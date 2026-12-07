@@ -1,4 +1,5 @@
 #include "companion.hpp"
+#include "companion-applications.hpp"
 #include <obs.h>
 #include <obs-frontend-api.h>
 #include <QCheckBox>
@@ -414,6 +415,10 @@ CreatoraCompanion::CreatoraCompanion(QWidget *parent) : QWidget(parent)
     fileButtons->addWidget(removeFileButton);
     filesLayout->addLayout(fileButtons);
     const int automationTab = tabs->addTab(buildAutomationTab(tabs), "Stream automation");
+    applications_ = new CompanionApplications(tabs);
+    tabs->addTab(applications_, "Applications");
+    connect(applications_, &CompanionApplications::settingsChanged, this, &CreatoraCompanion::saveSettings);
+    connect(applications_, &CompanionApplications::snapshotChanged, this, &CreatoraCompanion::sendApplicationSnapshot);
     connect(tabs, &QTabWidget::currentChanged, this, [this, automationTab](int index) {
         if (index == automationTab) requestAutomationRelays();
     });
@@ -426,6 +431,7 @@ CreatoraCompanion::CreatoraCompanion(QWidget *parent) : QWidget(parent)
     connect(connectButton_, &QPushButton::clicked, this, &CreatoraCompanion::connectNow);
     connect(disconnectButton_, &QPushButton::clicked, this, [this] {
         desiredConnected_ = false;
+        applications_->setRemoteConnected(false);
         retryTimer_.stop();
         socket_.close();
         setStatus("Disconnected");
@@ -551,12 +557,14 @@ CreatoraCompanion::CreatoraCompanion(QWidget *parent) : QWidget(parent)
         inventory.insert("files", allowedFileInventory());
         QJsonObject hello{{"type", "hello"}, {"protocol", 1}, {"device_id", deviceId_},
                           {"stream_automation", true}, {"stream_automation_editor", true},
+                          {"application_launcher", true},
                           {"capabilities", QJsonArray{"scene.switch", "sceneitem.visibility", "input.mute", "source.screenshot", "file.read"}},
                           {"inventory", inventory}};
         socket_.sendTextMessage(QString::fromUtf8(QJsonDocument(hello).toJson(QJsonDocument::Compact)));
     });
     connect(&socket_, &CompanionIo::disconnected, this, [this] {
         helloAccepted_ = false;
+        applications_->setRemoteConnected(false);
         ++fileSession_;
         grantedPermissions_ = {};
         automation_ = {};
@@ -583,9 +591,11 @@ CreatoraCompanion::CreatoraCompanion(QWidget *parent) : QWidget(parent)
         if (payload.value("type").toString() == "hello.accepted") {
             helloAccepted_ = true;
             grantedPermissions_ = payload.value("permissions").toArray();
+            applications_->setRemoteConnected(grantedPermissions_.contains(QJsonValue(QStringLiteral("application.manage"))));
             setStatus("Connected");
             lastFileHashes_.clear();
             sendAllowedFileValues();
+            sendApplicationSnapshot();
         } else if (payload.value("type").toString() == "stream.automation" && helloAccepted_) {
             receiveAutomation(payload);
         } else if (payload.value("type").toString() == "stream.relays" && helloAccepted_) {
@@ -623,6 +633,7 @@ void CreatoraCompanion::shutdown()
     automationSyncTimeout_.stop();
     fileSyncTimer_.stop();
     socket_.stop();
+    applications_->shutdown();
     backgroundThread_.requestInterruption();
     QMetaObject::invokeMethod(background_, [] { QThread::currentThread()->quit(); }, Qt::QueuedConnection);
 #ifdef Q_OS_WIN
@@ -1190,6 +1201,12 @@ void CreatoraCompanion::applyBitrate(double kbps)
 void CreatoraCompanion::frontendEvent(enum obs_frontend_event event, void *data)
 {
     auto *self = static_cast<CreatoraCompanion *>(data);
+    if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING) {
+        QMetaObject::invokeMethod(self, [self] {
+            self->applications_->startup(static_cast<QWidget *>(obs_frontend_get_main_window()));
+        }, Qt::QueuedConnection);
+        return;
+    }
     if (event == OBS_FRONTEND_EVENT_STREAMING_STARTED) {
         self->streamStartedAtMs_ = QDateTime::currentMSecsSinceEpoch();
         return;
@@ -1402,6 +1419,14 @@ void CreatoraCompanion::sendResult(const QString &id, bool ok, const QString &re
     if (socket_.state() == QAbstractSocket::ConnectedState)
         socket_.sendTextMessage(QString::fromUtf8(QJsonDocument(value).toJson(QJsonDocument::Compact)));
 }
+void CreatoraCompanion::sendApplicationSnapshot()
+{
+    if (shuttingDown_ || !helloAccepted_ || !grantedPermissions_.contains(QJsonValue(QStringLiteral("application.manage"))) ||
+        socket_.state() != QAbstractSocket::ConnectedState) return;
+    const auto data = QJsonDocument(QJsonObject{{"type", "application.snapshot"}, {"applications", applications_->snapshot()}});
+    socket_.sendTextMessage(QString::fromUtf8(data.toJson(QJsonDocument::Compact)));
+}
+
 void CreatoraCompanion::processCommand(const QJsonObject &message)
 {
     const QString id = message.value("id").toString();
@@ -1416,6 +1441,18 @@ void CreatoraCompanion::processCommand(const QJsonObject &message)
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     if (expiry < now - (action == "source.screenshot" ? 0 : kMaxClockSkewMs) || expiry > now + 30000) { sendResult(id, false, "expired_or_invalid_ttl"); return; }
     const QJsonObject args = message.value("args").toObject();
+    if (action == "application.start" || action == "application.restart") {
+        const auto applicationId = args.value("applicationId").toString();
+        if (expiry <= now || args.size() != 1 || !isUuid(applicationId) ||
+            !grantedPermissions_.contains(QJsonValue(QStringLiteral("application.manage")))) {
+            sendResult(id, false, "application_not_allowed");
+            return;
+        }
+        applications_->command(applicationId, action == "application.restart", expiry, [this, id, session = fileSession_](const QString &reason) {
+            if (session == fileSession_ && helloAccepted_ && !shuttingDown_) sendResult(id, reason.isEmpty(), reason);
+        });
+        return;
+    }
     if (action == "source.screenshot") {
         captureScreenshot(id, expiry, args);
         return;
@@ -1676,7 +1713,7 @@ void CreatoraCompanion::loadSettings()
     QMetaObject::invokeMethod(background_, [this, defaultUrl = baseUrl_] {
         QString url = defaultUrl;
         QJsonArray files;
-        QJsonObject credentials, automation;
+        QJsonObject credentials, automation, applications;
         bool autoConnect = false;
         if (auto settings = companionSettings()) {
             url = settings->value("url", url).toString();
@@ -1690,13 +1727,14 @@ void CreatoraCompanion::loadSettings()
             }
             autoConnect = settings->value("auto_connect", false).toBool();
             files = QJsonDocument::fromJson(settings->value("allowed_files").toByteArray()).array();
+            applications = QJsonDocument::fromJson(settings->value("applications").toByteArray()).object();
             if (!encryptedCredentials.isEmpty())
                 credentials = QJsonDocument::fromJson(unprotect(QByteArray::fromBase64(encryptedCredentials))).object();
             const auto encryptedAutomation = settings->value("encrypted_automation").toByteArray();
             if (!encryptedAutomation.isEmpty())
                 automation = QJsonDocument::fromJson(unprotect(QByteArray::fromBase64(encryptedAutomation))).object();
         }
-        QMetaObject::invokeMethod(this, [this, url, autoConnect, files, credentials, automation] {
+        QMetaObject::invokeMethod(this, [this, url, autoConnect, files, credentials, automation, applications] {
             if (shuttingDown_) return;
             baseUrl_ = url;
             urlInput_->setText(url);
@@ -1721,6 +1759,7 @@ void CreatoraCompanion::loadSettings()
                 approvedStatsEndpoint_ = automation.value("approvedEndpoint").toString();
             }
             showAutomationForm(automationDraft_.isEmpty() ? automationBase_ : automationDraft_);
+            applications_->load(applications);
             setEnabled(true);
             setStatus(deviceId_.isEmpty() ? "Not paired" : "Paired · disconnected");
             if (autoConnect && !refreshToken_.isEmpty())
@@ -1738,11 +1777,13 @@ void CreatoraCompanion::saveSettings()
                                  {"name", item->data(Qt::UserRole + 2).toString()},
                                  {"path", item->data(Qt::UserRole + 1).toString()}});
     }
-    QMetaObject::invokeMethod(background_, [url = baseUrl_, autoConnect = autoConnect_->isChecked(), files] {
+    QMetaObject::invokeMethod(background_, [url = baseUrl_, autoConnect = autoConnect_->isChecked(), files,
+                                           applications = applications_->settings()] {
         if (auto settings = companionSettings()) {
             settings->setValue("url", url);
             settings->setValue("auto_connect", autoConnect);
             settings->setValue("allowed_files", QJsonDocument(files).toJson(QJsonDocument::Compact));
+            settings->setValue("applications", QJsonDocument(applications).toJson(QJsonDocument::Compact));
         }
     }, Qt::QueuedConnection);
 }
@@ -1775,6 +1816,7 @@ void CreatoraCompanion::persistAutomation()
 void CreatoraCompanion::forgetSecrets()
 {
     deviceId_.clear(); accessToken_.clear(); refreshToken_.clear();
+    applications_->revokeRemoteAccess();
     refreshing_ = false;
     automation_ = {};
     automationBase_ = {};

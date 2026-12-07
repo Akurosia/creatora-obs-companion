@@ -24,6 +24,7 @@ class QSpinBox;
 class QTableWidget;
 class QFormLayout;
 class QMenu;
+class CompanionApplications;
 
 class CreatoraCompanion final : public QWidget {
     Q_OBJECT
@@ -40,6 +41,7 @@ private:
     QPushButton *pairButton_ = nullptr, *connectButton_ = nullptr, *disconnectButton_ = nullptr, *unpairButton_ = nullptr;
     QCheckBox *autoConnect_ = nullptr;
     CompanionIo socket_;
+    CompanionApplications *applications_ = nullptr;
     QThread backgroundThread_;
     QObject *background_ = nullptr;
 #ifdef Q_OS_WIN
@@ -119,6 +121,7 @@ private:
     void uploadScreenshot(const QNetworkRequest &request, const QByteArray &body, const QString &id,
                           qint64 expiry, quint64 session, bool retry);
     void sendResult(const QString &id, bool ok, const QString &reason);
+    void sendApplicationSnapshot();
     void request(const QString &path, const QJsonObject &body,
                  const std::function<void(int, QJsonObject)> &done,
                  const QString &bearer = {});

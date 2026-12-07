@@ -52,6 +52,12 @@ Save changes in either editor. The companion saves local drafts and syncs them w
 
 The same dashboard has separate opt-ins to stop streaming after a confirmed outgoing Twitch raid and to close OBS normally after its streaming output stops. Grant **Stream beenden und OBS schließen** to the selected device to use either option. OBS stays open while recording, the replay buffer, or the virtual camera is active.
 
+### Application launcher
+
+Open **Settings → Applications** to add Windows executables to named loadouts. Select the programs to launch with OBS, start minimized, or close when OBS exits. You can manually start, restart, or close an application from the same tab. Use `--autostarter "Loadout name"` when starting OBS to select the startup loadout. If startup confirmation is enabled, this selection still asks for confirmation.
+
+**Integrationen → OBS-Anwendungen** shows the active loadout on connected companions. Allow **Anwendungen anzeigen und steuern** on the paired device, enable **Remote control** for individual applications, and grant moderators the team permission **OBS-Anwendungen steuern**. Creatora receives the app’s display name, status, and an identifier. Executable paths stay local. Restart waits for the application to close normally before starting it again. The close-on-exit option applies to programs launched by this companion.
+
 ## Status
 
 This is **source code, not a verified OBS 33 binary**. It was not compiled against OBS 33 here because the Windows OBS/Qt development toolchain is unavailable in this environment. Runtime compatibility, secure pairing, and command execution require integration testing with your actual Creatora server and OBS 33.
