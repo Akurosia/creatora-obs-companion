@@ -5,23 +5,28 @@
 #include <QClipboard>
 #include <QGuiApplication>
 #include <QCloseEvent>
+#include <QComboBox>
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDesktopServices>
+#include <QDialog>
+#include <QTabWidget>
 #include <QFormLayout>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QDir>
 #include <QHBoxLayout>
+#include <QHeaderView>
 #include <QInputDialog>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QJsonParseError>
 #include <QStringList>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMap>
+#include <QMenu>
 #include <QMessageBox>
 #include <QNetworkReply>
 #include <QUrlQuery>
@@ -31,9 +36,12 @@
 #include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QSettings>
-#include <QSslSocket>
+#include <QScopeGuard>
+#include <QSignalBlocker>
+#include <QSpinBox>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <QTableWidget>
 #include <QPointer>
 #include <QUuid>
 #include <QByteArray>
@@ -46,6 +54,7 @@
 #include <wincrypt.h>
 #endif
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <memory>
 
@@ -53,6 +62,43 @@
 char *creatoraModuleConfigPath(const char *file);
 
 namespace {
+constexpr bool bitrateSwitchesAfterStableSamples()
+{
+    BitrateSwitcher state;
+    if (state.observe(2, 2) || state.observe(4, 2)) return false;
+    state.interrupt();
+    if (state.observe(4, 2) || !state.observe(4, 2)) return false;
+    state.applied = 4;
+    return !state.observe(4, 2) && !state.observe(0, 2) && state.observe(0, 2);
+}
+static_assert(bitrateSwitchesAfterStableSamples());
+
+QJsonObject comparableAutomation(QJsonObject settings)
+{
+    settings.remove("version");
+    settings.remove("deviceId");
+    return settings;
+}
+
+QString statsEndpointKey(const QJsonObject &source)
+{
+    const auto url = source.value("url").toString();
+    if (url.isEmpty()) return {};
+    return QString::fromLatin1(QCryptographicHash::hash(
+        (source.value("type").toString() + '\n' + url).toUtf8(), QCryptographicHash::Sha256).toHex());
+}
+
+QString switchScene(const QString &name)
+{
+    if (name.isEmpty() || name.size() > 256) return "invalid_scene";
+    obs_source_t *scene = obs_get_source_by_name(name.toUtf8().constData());
+    if (!scene) return "scene_not_found";
+    const bool valid = obs_source_get_type(scene) == OBS_SOURCE_TYPE_SCENE;
+    if (valid) obs_frontend_set_current_scene(scene);
+    obs_source_release(scene);
+    return valid ? QStringLiteral("ok") : QStringLiteral("not_a_scene");
+}
+
 // Use OBS's own config root: a portable OBS installation keeps this file
 // alongside its own config, independently of other OBS installations.
 std::unique_ptr<QSettings> companionSettings()
@@ -99,7 +145,6 @@ std::unique_ptr<QSettings> companionSettings()
 }
 
 constexpr int kMaxReplyBytes = 32768;
-constexpr int kMaxCommandBytes = 8192;
 constexpr int kMaxClockSkewMs = 5000;
 constexpr int kMaxScreenshotBytes = 2000000;
 #ifndef CREATORA_PLUGIN_VERSION
@@ -261,6 +306,15 @@ QByteArray unprotect(QByteArray data)
     return {};
 #endif
 }
+bool writeProtectedSetting(const QString &key, const QJsonObject &data)
+{
+    const QByteArray cipher = protect(QJsonDocument(data).toJson(QJsonDocument::Compact));
+    auto settings = companionSettings();
+    if (!settings || cipher.isEmpty()) return false;
+    settings->setValue(key, cipher.toBase64());
+    settings->sync();
+    return settings->status() == QSettings::NoError;
+}
 }
 
 QString CreatoraCompanion::randomString()
@@ -274,11 +328,25 @@ QString CreatoraCompanion::randomString()
 
 CreatoraCompanion::CreatoraCompanion(QWidget *parent) : QWidget(parent)
 {
+    background_ = new QObject;
+    background_->moveToThread(&backgroundThread_);
+    backgroundThread_.setObjectName("Creatora background");
+    connect(&backgroundThread_, &QThread::finished, background_, &QObject::deleteLater);
+    backgroundThread_.start();
     setObjectName("CreatoraCompanion");
     auto *layout = new QVBoxLayout(this);
     status_ = new QLabel("Disconnected", this);
     status_->setWordWrap(true);
     layout->addWidget(status_);
+    auto *settings = new QDialog(this, Qt::Window);
+    settings->setWindowTitle("Creatora Companion settings");
+    settings->resize(520, 325);
+    auto *settingsLayout = new QVBoxLayout(settings);
+    auto *tabs = new QTabWidget(settings);
+    settingsLayout->addWidget(tabs);
+    auto *general = new QWidget(tabs);
+    auto *generalLayout = new QVBoxLayout(general);
+    tabs->addTab(general, "Connection");
     auto *updateRow = new QHBoxLayout;
     updateInfo_ = new QLabel(QString("Version %1").arg(QStringLiteral(CREATORA_PLUGIN_VERSION)), this);
     updateInfo_->setWordWrap(true);
@@ -287,14 +355,14 @@ CreatoraCompanion::CreatoraCompanion(QWidget *parent) : QWidget(parent)
     auto *checkUpdatesButton = new QPushButton("Check updates", this);
     updateRow->addWidget(updateInfo_, 1);
     updateRow->addWidget(checkUpdatesButton);
-    layout->addLayout(updateRow);
+    generalLayout->addLayout(updateRow);
     connect(checkUpdatesButton, &QPushButton::clicked, this, &CreatoraCompanion::checkForUpdates);
 
     urlInput_ = new QLineEdit(this);
     urlInput_->setPlaceholderText("https://creatora.example.com");
     auto *form = new QFormLayout;
     form->addRow("Server URL", urlInput_);
-    layout->addLayout(form);
+    generalLayout->addLayout(form);
     pairingCode_ = new QLabel("", this);
     pairingCode_->setTextInteractionFlags(Qt::TextSelectableByMouse);
     pairingCode_->setWordWrap(true);
@@ -313,20 +381,30 @@ CreatoraCompanion::CreatoraCompanion(QWidget *parent) : QWidget(parent)
     pairButton_ = new QPushButton("Pair this OBS", this);
     connectButton_ = new QPushButton("Connect", this);
     disconnectButton_ = new QPushButton("Disconnect", this);
-    unpairButton_ = new QPushButton("Unpair local device", this);
+    unpairButton_ = new QPushButton("Unpair", this);
+    auto *settingsButton = new QPushButton("Settings…", this);
     buttons->addWidget(pairButton_);
     buttons->addWidget(connectButton_);
     buttons->addWidget(disconnectButton_);
     buttons->addWidget(unpairButton_);
+    buttons->addWidget(settingsButton);
     layout->addLayout(buttons);
+    connect(settingsButton, &QPushButton::clicked, this, [settings] {
+        settings->show();
+        settings->raise();
+        settings->activateWindow();
+    });
     autoConnect_ = new QCheckBox("Connect automatically when OBS starts (security risk)", this);
     autoConnect_->setChecked(false);
-    layout->addWidget(autoConnect_);
-    layout->addWidget(new QLabel("Allowed files (paths stay local)", this));
+    generalLayout->addWidget(autoConnect_);
+    generalLayout->addStretch();
+    auto *files = new QWidget(tabs);
+    auto *filesLayout = new QVBoxLayout(files);
+    tabs->addTab(files, "Allowed files");
+    filesLayout->addWidget(new QLabel("Paths stay on this computer", files));
     allowedFilesList_ = new QListWidget(this);
-    allowedFilesList_->setMaximumHeight(110);
     allowedFilesList_->setWordWrap(false);
-    layout->addWidget(allowedFilesList_);
+    filesLayout->addWidget(allowedFilesList_, 1);
     auto *fileButtons = new QHBoxLayout;
     auto *addFileButton = new QPushButton("Allow file…", this);
     auto *renameFileButton = new QPushButton("Rename selected…", this);
@@ -334,35 +412,23 @@ CreatoraCompanion::CreatoraCompanion(QWidget *parent) : QWidget(parent)
     fileButtons->addWidget(addFileButton);
     fileButtons->addWidget(renameFileButton);
     fileButtons->addWidget(removeFileButton);
-    layout->addLayout(fileButtons);
+    filesLayout->addLayout(fileButtons);
+    const int automationTab = tabs->addTab(buildAutomationTab(tabs), "Stream automation");
+    connect(tabs, &QTabWidget::currentChanged, this, [this, automationTab](int index) {
+        if (index == automationTab) requestAutomationRelays();
+    });
+    connect(settingsButton, &QPushButton::clicked, this, [this, tabs, automationTab] {
+        if (tabs->currentIndex() == automationTab) requestAutomationRelays();
+    });
     layout->addStretch();
-    connect(&fileWatcher_, &QFileSystemWatcher::fileChanged, this, [this](const QString &path) {
-        for (int index = 0; index < allowedFilesList_->count(); ++index) {
-            const auto *item = allowedFilesList_->item(index);
-            if (item->data(Qt::UserRole + 1).toString() == path)
-                lastFileHashes_.remove(item->data(Qt::UserRole).toString());
-        }
-        QTimer::singleShot(50, this, [this] {
-            refreshAllowedFileWatcher();
-            sendAllowedFileValues();
-        });
-    });
-    connect(&fileWatcher_, &QFileSystemWatcher::directoryChanged, this, [this] {
-        QTimer::singleShot(50, this, [this] {
-            refreshAllowedFileWatcher();
-            sendAllowedFileValues();
-        });
-    });
-    loadSettings();
-    refreshAllowedFileWatcher();
-    urlInput_->setText(baseUrl_);
+    setStatus("Loading companion settings…");
     connect(pairButton_, &QPushButton::clicked, this, &CreatoraCompanion::startPairing);
     connect(connectButton_, &QPushButton::clicked, this, &CreatoraCompanion::connectNow);
     connect(disconnectButton_, &QPushButton::clicked, this, [this] {
         desiredConnected_ = false;
         retryTimer_.stop();
         socket_.close();
-        setStatus("Disconnected manually; remote commands disabled");
+        setStatus("Disconnected");
     });
     connect(unpairButton_, &QPushButton::clicked, this, [this] {
         const auto reply = QMessageBox::warning(this, "Unpair OBS companion",
@@ -380,28 +446,38 @@ CreatoraCompanion::CreatoraCompanion(QWidget *parent) : QWidget(parent)
         saveSettings();
         setStatus("Local pairing removed. Revoke device in Creatora dashboard.");
     });
-    connect(addFileButton, &QPushButton::clicked, this, [this] {
+    connect(addFileButton, &QPushButton::clicked, this, [this, addFileButton] {
         if (allowedFilesList_->count() >= 20) {
             QMessageBox::warning(this, "File limit", "At most 20 files can be allowed.");
             return;
         }
         const QString path = QFileDialog::getOpenFileName(this, "Allow text file");
         if (path.isEmpty()) return;
-        const QString canonical = QFileInfo(path).canonicalFilePath();
-        if (canonical.isEmpty()) return;
-        for (int index = 0; index < allowedFilesList_->count(); ++index)
-            if (allowedFilesList_->item(index)->data(Qt::UserRole + 1).toString() == canonical) return;
-        bool accepted = false;
-        const QString name = QInputDialog::getText(this, "File display name", "Name shown in Creatora:",
-            QLineEdit::Normal, QFileInfo(canonical).fileName(), &accepted).trimmed().left(100);
-        if (!accepted || name.isEmpty()) return;
-        auto *item = new QListWidgetItem(allowedFilesList_);
-        item->setData(Qt::UserRole, QUuid::createUuid().toString(QUuid::WithoutBraces));
-        item->setData(Qt::UserRole + 1, canonical);
-        setAllowedFileLabel(item, name, canonical);
-        saveSettings();
-        refreshAllowedFileWatcher();
-        if (socket_.state() == QAbstractSocket::ConnectedState) socket_.close();
+        addFileButton->setEnabled(false);
+        QMetaObject::invokeMethod(background_, [this, path, addFileButton] {
+            if (QThread::currentThread()->isInterruptionRequested()) return;
+            beginAllowedFileIo();
+            const auto finish = qScopeGuard([this] { endAllowedFileIo(); });
+            const QString canonical = QFileInfo(path).canonicalFilePath();
+            QMetaObject::invokeMethod(this, [this, canonical, addFileButton] {
+                if (shuttingDown_) return;
+                addFileButton->setEnabled(true);
+                if (canonical.isEmpty()) return;
+                for (int index = 0; index < allowedFilesList_->count(); ++index) {
+                    if (allowedFilesList_->item(index)->data(Qt::UserRole + 1).toString() == canonical) return;
+                }
+                bool accepted = false;
+                const QString name = QInputDialog::getText(this, "File display name", "Name shown in Creatora:",
+                    QLineEdit::Normal, QFileInfo(canonical).fileName(), &accepted).trimmed().left(100);
+                if (!accepted || name.isEmpty()) return;
+                auto *item = new QListWidgetItem(allowedFilesList_);
+                item->setData(Qt::UserRole, QUuid::createUuid().toString(QUuid::WithoutBraces));
+                item->setData(Qt::UserRole + 1, canonical);
+                setAllowedFileLabel(item, name, canonical);
+                saveSettings();
+                if (socket_.state() == QAbstractSocket::ConnectedState) socket_.close();
+            }, Qt::QueuedConnection);
+        }, Qt::QueuedConnection);
     });
     connect(renameFileButton, &QPushButton::clicked, this, [this] {
         auto *item = allowedFilesList_->currentItem();
@@ -418,7 +494,6 @@ CreatoraCompanion::CreatoraCompanion(QWidget *parent) : QWidget(parent)
     connect(removeFileButton, &QPushButton::clicked, this, [this] {
         delete allowedFilesList_->takeItem(allowedFilesList_->currentRow());
         saveSettings();
-        refreshAllowedFileWatcher();
         if (socket_.state() == QAbstractSocket::ConnectedState) socket_.close();
     });
     connect(autoConnect_, &QCheckBox::toggled, this, [this](bool checked) {
@@ -461,66 +536,674 @@ CreatoraCompanion::CreatoraCompanion(QWidget *parent) : QWidget(parent)
         if (desiredConnected_ && !refreshing_) refreshCredentials(false);
     });
     tokenRefresh_.setInterval(8 * 60 * 1000);
-    connect(&fileSyncTimer_, &QTimer::timeout, this, [this] {
-        refreshAllowedFileWatcher();
-        sendAllowedFileValues();
-    });
+    connect(&fileSyncTimer_, &QTimer::timeout, this, &CreatoraCompanion::sendAllowedFileValues);
     fileSyncTimer_.setInterval(1000);
     fileSyncTimer_.start();
-    connect(&socket_, &QWebSocket::connected, this, [this] {
+    connect(&bitrateTimer_, &QTimer::timeout, this, &CreatoraCompanion::sampleBitrate);
+    bitrateTimer_.start(1000);
+    obs_frontend_add_event_callback(&CreatoraCompanion::frontendEvent, this);
+    connect(&socket_, &CompanionIo::connected, this, [this] {
         retryAttempt_ = 0;
         helloAccepted_ = false;
         tokenRefresh_.start();
-        setStatus("Connected (remote control enabled)");
+        setStatus("Connecting…");
         QJsonObject inventory = obsInventory();
         inventory.insert("files", allowedFileInventory());
         QJsonObject hello{{"type", "hello"}, {"protocol", 1}, {"device_id", deviceId_},
+                          {"stream_automation", true}, {"stream_automation_editor", true},
                           {"capabilities", QJsonArray{"scene.switch", "sceneitem.visibility", "input.mute", "source.screenshot", "file.read"}},
                           {"inventory", inventory}};
         socket_.sendTextMessage(QString::fromUtf8(QJsonDocument(hello).toJson(QJsonDocument::Compact)));
     });
-    connect(&socket_, &QWebSocket::disconnected, this, [this] {
+    connect(&socket_, &CompanionIo::disconnected, this, [this] {
         helloAccepted_ = false;
+        ++fileSession_;
+        grantedPermissions_ = {};
+        automation_ = {};
+        automationCloud_ = {};
+        receivedAutomationVersion_ = -1;
+        automationRelayRefresh_ = false;
+        automationManualSync_ = false;
+        automationRelays_ = {};
+        updateAutomationRelays(automationRelay_->currentData().toString());
+        automationEditable_ = false;
+        if (automationResyncRequested_) automationSyncStatus_->setText("Reconnecting to resync…");
+        else if (automationSaving_ || !automationDraft_.isEmpty() || automationNeedsResync_)
+            warnAutomationSync("Disconnected before settings could sync.");
+        else automationSyncStatus_->setText("Disconnected from Creatora.");
+        resetBitrate();
         tokenRefresh_.stop();
         if (!desiredConnected_ || shuttingDown_) return;
         setStatus("Connection lost; retrying with bounded backoff");
         const int delay = std::min(60000, 2000 * (1 << std::min(retryAttempt_++, 5)));
         retryTimer_.start(delay);
     });
-    connect(&socket_, &QWebSocket::textMessageReceived, this, [this](const QString &message) {
-        if (message.toUtf8().size() > kMaxCommandBytes) { socket_.close(); return; }
-        const auto doc = QJsonDocument::fromJson(message.toUtf8());
-        if (!doc.isObject()) return;
-        const auto payload = doc.object();
+    connect(&socket_, &CompanionIo::messageReceived, this, [this](const QJsonObject &payload) {
+        if (!desiredConnected_ || shuttingDown_) return;
         if (payload.value("type").toString() == "hello.accepted") {
             helloAccepted_ = true;
+            grantedPermissions_ = payload.value("permissions").toArray();
+            setStatus("Connected");
             lastFileHashes_.clear();
             sendAllowedFileValues();
-        } else if (payload.value("type").toString() == "command") processCommand(payload);
+        } else if (payload.value("type").toString() == "stream.automation" && helloAccepted_) {
+            receiveAutomation(payload);
+        } else if (payload.value("type").toString() == "stream.relays" && helloAccepted_) {
+            automationRelays_ = payload.value("relays").toArray();
+            updateAutomationRelays(automationRelay_->currentData().toString());
+        } else if (payload.value("type").toString() == "stream.automation.error" && helloAccepted_) {
+            warnAutomationSync(payload.value("message").toString());
+        } else if (payload.value("type").toString() == "stream.sample" && helloAccepted_) {
+            if (cloudSampleWait_.isValid() && payload.value("id").toDouble() == double(sampleId_)) {
+                cloudSampleWait_.invalidate();
+                if (obs_frontend_streaming_active()) sampleMediaMtx(payload.value("sample").toObject());
+            }
+        } else if (payload.value("type").toString() == "command" && helloAccepted_) {
+            processCommand(payload);
+        }
         else if (payload.value("type").toString() == "ping")
             socket_.sendTextMessage(QStringLiteral("{\"type\":\"pong\"}"));
     });
     QTimer::singleShot(5000, this, &CreatoraCompanion::checkForUpdates);
-    if (autoConnect_->isChecked() && !refreshToken_.isEmpty()) {
-        QTimer::singleShot(1500, this, &CreatoraCompanion::connectNow);
-    }
+    loadSettings();
 }
+
+CreatoraCompanion::~CreatoraCompanion() { shutdown(); }
 
 void CreatoraCompanion::shutdown()
 {
     if (shuttingDown_) return;
     shuttingDown_ = true;
+    obs_frontend_remove_event_callback(&CreatoraCompanion::frontendEvent, this);
+    bitrateTimer_.stop();
     desiredConnected_ = false;
     pairingPoll_.stop();
     retryTimer_.stop();
     tokenRefresh_.stop();
+    automationSyncTimeout_.stop();
     fileSyncTimer_.stop();
-    fileWatcher_.removePaths(fileWatcher_.files());
-    fileWatcher_.removePaths(fileWatcher_.directories());
-    socket_.close();
-    saveSettings();
+    socket_.stop();
+    backgroundThread_.requestInterruption();
+    QMetaObject::invokeMethod(background_, [] { QThread::currentThread()->quit(); }, Qt::QueuedConnection);
+#ifdef Q_OS_WIN
+    while (!backgroundThread_.wait(50)) {
+        const QMutexLocker lock(&allowedFileIoMutex_);
+        if (allowedFileIoThread_) CancelSynchronousIo(allowedFileIoThread_);
+    }
+#else
+    backgroundThread_.wait();
+#endif
 }
-void CreatoraCompanion::setStatus(const QString &text) { status_->setText(text); }
+void CreatoraCompanion::setStatus(const QString &text)
+{
+    status_->setText(text);
+    const bool paired = !deviceId_.isEmpty() && !refreshToken_.isEmpty();
+    pairButton_->setVisible(!paired);
+    unpairButton_->setVisible(paired);
+    connectButton_->setVisible(paired && !desiredConnected_);
+    disconnectButton_->setVisible(paired && desiredConnected_);
+    pairingCode_->setVisible(!pairingCode_->text().isEmpty());
+}
+
+QWidget *CreatoraCompanion::buildAutomationTab(QWidget *parent)
+{
+    auto *page = new QWidget(parent);
+    auto *layout = new QVBoxLayout(page);
+    automationStatus_ = new QLabel(page);
+    automationStatus_->setTextFormat(Qt::PlainText);
+    automationStatus_->setWordWrap(true);
+    layout->addWidget(automationStatus_);
+    automationEnabled_ = new QCheckBox("Switch scenes based on bitrate", page);
+    layout->addWidget(automationEnabled_);
+    auto *form = new QFormLayout;
+    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    automationForm_ = form;
+    layout->addLayout(form);
+    automationSource_ = new QComboBox(page);
+    automationSource_->addItem("OBS output", "obs");
+    automationSource_->addItem("Creatora MediaMTX", "bundled-mediamtx");
+    automationSource_->addItem("External MediaMTX", "mediamtx");
+    automationSource_->addItem("BELABOX Cloud", "belabox");
+    automationSource_->addItem("JSON statistics", "json");
+    form->addRow("Bitrate source", automationSource_);
+    automationRelay_ = new QComboBox(page);
+    form->addRow("Creatora relay", automationRelay_);
+    automationUrl_ = new QLineEdit(page);
+    automationUrl_->setMaxLength(2048);
+    automationUrl_->setEchoMode(QLineEdit::Password);
+    form->addRow("Statistics URL", automationUrl_);
+    automationSourceHint_ = new QLabel(page);
+    automationSourceHint_->setWordWrap(true);
+    form->addRow(automationSourceHint_);
+    automationApprove_ = new QPushButton(page);
+    form->addRow(automationApprove_);
+    automationDelay_ = new QSpinBox(page);
+    automationDelay_->setRange(2, 60);
+    form->addRow("Stable samples (about one per second)", automationDelay_);
+
+    automationLevels_ = new QTableWidget(0, 3, page);
+    automationLevels_->setHorizontalHeaderLabels({"From (kbps)", "OBS scene", ""});
+    automationLevels_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    automationLevels_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    automationLevels_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    automationLevels_->verticalHeader()->hide();
+    automationLevels_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    automationLevels_->setSelectionMode(QAbstractItemView::SingleSelection);
+    automationLevels_->setMinimumHeight(125);
+    layout->addWidget(automationLevels_, 1);
+    automationAdd_ = new QPushButton("Add level", page);
+    layout->addWidget(automationAdd_, 0, Qt::AlignLeft);
+    automationRaid_ = new QCheckBox("Stop streaming after a confirmed outgoing Twitch raid", page);
+    automationClose_ = new QCheckBox("Close OBS after the stream ends", page);
+    layout->addWidget(automationRaid_);
+    layout->addWidget(automationClose_);
+
+    automationSyncStatus_ = new QLabel("Connect to sync with Creatora.", page);
+    automationSyncStatus_->setTextFormat(Qt::PlainText);
+    automationSyncStatus_->setWordWrap(true);
+    layout->addWidget(automationSyncStatus_);
+    auto *syncButtons = new QHBoxLayout;
+    automationSave_ = new QPushButton("Save settings", page);
+    automationResync_ = new QPushButton("Resync", page);
+    automationConflictMenu_ = new QMenu(automationResync_);
+    auto *useLocal = automationConflictMenu_->addAction("Use local settings");
+    auto *useCloud = automationConflictMenu_->addAction("Use cloud settings");
+    syncButtons->addWidget(automationSave_);
+    syncButtons->addWidget(automationResync_);
+    syncButtons->addStretch();
+    layout->addLayout(syncButtons);
+    automationResync_->hide();
+    automationSyncTimeout_.setSingleShot(true);
+    connect(&automationSyncTimeout_, &QTimer::timeout, this, [this] {
+        warnAutomationSync("Creatora did not confirm the settings in time.");
+    });
+
+    const auto edited = [this] { if (!loadingAutomationForm_) editingAutomationForm_ = true; };
+    for (auto *check : {automationEnabled_, automationRaid_, automationClose_})
+        connect(check, &QCheckBox::toggled, this, edited);
+    connect(automationDelay_, &QSpinBox::valueChanged, this, edited);
+    connect(automationRelay_, &QComboBox::currentIndexChanged, this, edited);
+    connect(automationLevels_, &QTableWidget::cellChanged, this, [this, edited](int, int column) {
+        edited();
+        if (column == 0) automationLevels_->sortItems(0, Qt::AscendingOrder);
+    });
+    connect(automationSource_, &QComboBox::currentIndexChanged, this, [this, edited] {
+        edited();
+        updateAutomationSourceFields();
+        requestAutomationRelays();
+    });
+    connect(automationUrl_, &QLineEdit::textChanged, this, [this, edited] {
+        edited();
+        updateAutomationSourceFields();
+    });
+    connect(automationAdd_, &QPushButton::clicked, this, [this, edited] {
+        appendAutomationLevel(0, {});
+        auto *threshold = automationLevels_->item(automationLevels_->rowCount() - 1, 0);
+        automationLevels_->sortItems(0, Qt::AscendingOrder);
+        automationLevels_->editItem(threshold);
+        edited();
+    });
+    connect(automationSave_, &QPushButton::clicked, this, &CreatoraCompanion::saveAutomationForm);
+    connect(useLocal, &QAction::triggered, this, [this] {
+        if (automationCloud_.isEmpty() || !automationEditable_) return;
+        automationBase_ = automationCloud_;
+        automationNeedsResync_ = false;
+        persistAutomation();
+        syncAutomationDraft();
+    });
+    connect(useCloud, &QAction::triggered, this, [this] {
+        if (automationCloud_.isEmpty() || !automationEditable_) return;
+        automationDraft_ = {};
+        editingAutomationForm_ = false;
+        persistAutomation();
+        requestAutomationSync();
+    });
+    connect(automationResync_, &QPushButton::clicked, this, &CreatoraCompanion::requestAutomationSync);
+    connect(automationApprove_, &QPushButton::clicked, this, [this, page] {
+        const QString url = automationUrl_->text().trimmed();
+        const auto key = statsEndpointKey({{"type", automationSource_->currentData().toString()}, {"url", url}});
+        if (key.isEmpty()) return;
+        if (key == approvedStatsEndpoint_) approvedStatsEndpoint_.clear();
+        else {
+            QUrl endpoint(url, QUrl::StrictMode);
+            if (!endpoint.isValid() || endpoint.host().isEmpty() ||
+                (endpoint.scheme() != "http" && endpoint.scheme() != "https")) return;
+            endpoint.setUserInfo(QString());
+            QMessageBox confirmation(QMessageBox::Question, "Allow statistics source",
+                "Allow this OBS installation to request statistics from " + endpoint.authority() + "?",
+                QMessageBox::Yes | QMessageBox::No, page);
+            confirmation.setTextFormat(Qt::PlainText);
+            confirmation.setDefaultButton(QMessageBox::No);
+            if (confirmation.exec() != QMessageBox::Yes) return;
+            approvedStatsEndpoint_ = key;
+        }
+        persistAutomation();
+        resetBitrate();
+        updateAutomationSourceFields();
+    });
+    return page;
+}
+
+void CreatoraCompanion::appendAutomationLevel(int minimum, const QString &scene)
+{
+    const QSignalBlocker block(automationLevels_);
+    const int row = automationLevels_->rowCount();
+    automationLevels_->insertRow(row);
+    auto *threshold = new QTableWidgetItem;
+    threshold->setData(Qt::EditRole, minimum);
+    automationLevels_->setItem(row, 0, threshold);
+    auto *scenes = new QComboBox(automationLevels_);
+    scenes->setEditable(true);
+    scenes->setInsertPolicy(QComboBox::NoInsert);
+    scenes->lineEdit()->setMaxLength(256);
+    for (const auto name : obsInventory().value("scenes").toArray()) scenes->addItem(name.toString());
+    scenes->setEditText(scene);
+    connect(scenes, &QComboBox::currentTextChanged, this, [this] {
+        if (!loadingAutomationForm_) editingAutomationForm_ = true;
+    });
+    automationLevels_->setCellWidget(row, 1, scenes);
+    auto *remove = new QPushButton("Remove", automationLevels_);
+    automationLevels_->setCellWidget(row, 2, remove);
+    connect(remove, &QPushButton::clicked, this, [this, remove] {
+        for (int row = 0; row < automationLevels_->rowCount(); ++row) {
+            if (automationLevels_->cellWidget(row, 2) != remove) continue;
+            automationLevels_->removeRow(row);
+            automationAdd_->setEnabled(true);
+            editingAutomationForm_ = true;
+            break;
+        }
+    });
+    automationAdd_->setEnabled(row + 1 < 12);
+}
+
+void CreatoraCompanion::showAutomationForm(const QJsonObject &settings)
+{
+    loadingAutomationForm_ = true;
+    automationEnabled_->setChecked(settings.value("bitrateEnabled").toBool());
+    automationRaid_->setChecked(settings.value("stopAfterRaid").toBool());
+    automationClose_->setChecked(settings.value("closeAfterStream").toBool());
+    automationDelay_->setValue(settings.value("stableSeconds").toInt(5));
+    const auto source = settings.value("source").toObject();
+    automationSource_->setCurrentIndex(std::max(0, automationSource_->findData(source.value("type").toString())));
+    automationUrl_->setText(source.value("url").toString());
+    updateAutomationRelays(source.value("relayId").toString());
+    automationLevels_->setRowCount(0);
+    automationAdd_->setEnabled(true);
+    if (settings.isEmpty()) appendAutomationLevel(0, {});
+    for (const auto value : settings.value("levels").toArray()) {
+        const auto level = value.toObject();
+        appendAutomationLevel(level.value("minKbps").toInt(), level.value("scene").toString());
+    }
+    automationLevels_->sortItems(0, Qt::AscendingOrder);
+    loadingAutomationForm_ = false;
+    editingAutomationForm_ = false;
+    updateAutomationSourceFields();
+}
+
+void CreatoraCompanion::updateAutomationRelays(const QString &selected)
+{
+    const QSignalBlocker block(automationRelay_);
+    automationRelay_->clear();
+    automationRelay_->addItem(!helloAccepted_ ? "Connect to Creatora to discover relays"
+        : automationRelays_.isEmpty() ? "No Creatora relays found" : "Select a relay", QString());
+    for (const auto value : automationRelays_) {
+        const auto relay = value.toObject();
+        automationRelay_->addItem(relay.value("path").toString(), relay.value("id").toString());
+    }
+    if (!selected.isEmpty() && automationRelay_->findData(selected) < 0)
+        automationRelay_->addItem("Saved relay", selected);
+    automationRelay_->setCurrentIndex(selected.isEmpty() ? (automationRelay_->count() == 2 ? 1 : 0)
+                                                          : automationRelay_->findData(selected));
+}
+
+void CreatoraCompanion::requestAutomationRelays()
+{
+    if (!loadingAutomationForm_ && helloAccepted_ && automationRelayRefresh_ &&
+        automationSource_->currentData().toString() == "bundled-mediamtx")
+        socket_.sendTextMessage(QStringLiteral("{\"type\":\"stream.relays.request\"}"));
+}
+
+void CreatoraCompanion::updateAutomationSourceFields()
+{
+    const auto type = automationSource_->currentData().toString();
+    const bool external = type != "obs" && type != "bundled-mediamtx";
+    automationForm_->setRowVisible(automationRelay_, type == "bundled-mediamtx");
+    automationForm_->setRowVisible(automationUrl_, external);
+    automationSourceHint_->setVisible(external);
+    automationSourceHint_->setText(type == "mediamtx" ? "Use the full Control API URL for the path, such as http://localhost:9997/v3/paths/get/live."
+        : type == "belabox" ? "Use the personal statistics URL from BELABOX Cloud."
+                            : "Use an HTTP(S) endpoint with a numeric bitrate field in kbps.");
+    const auto key = statsEndpointKey({{"type", type}, {"url", automationUrl_->text().trimmed()}});
+    automationApprove_->setVisible(external);
+    automationApprove_->setEnabled(!key.isEmpty());
+    automationApprove_->setText(!key.isEmpty() && key == approvedStatsEndpoint_
+                                   ? "Revoke access on this computer" : "Allow this statistics URL on this computer…");
+}
+
+void CreatoraCompanion::saveAutomationForm()
+{
+    if (automationSaving_) return;
+    const auto type = automationSource_->currentData().toString();
+    QJsonObject source{{"type", type}};
+    if (type == "bundled-mediamtx") source.insert("relayId", automationRelay_->currentData().toString());
+    else if (type != "obs") source.insert("url", automationUrl_->text().trimmed());
+    const bool enabled = automationEnabled_->isChecked();
+    QMap<int, QString> levels;
+    for (int row = 0; row < automationLevels_->rowCount(); ++row) {
+        bool valid;
+        const int minimum = automationLevels_->item(row, 0)->text().toInt(&valid);
+        const auto scene = qobject_cast<QComboBox *>(automationLevels_->cellWidget(row, 1))->currentText().trimmed();
+        if (!valid || minimum < 0 || minimum > 100000 || levels.contains(minimum) || (enabled && scene.isEmpty())) {
+            automationSyncStatus_->setText("Use a unique whole number from 0 to 100000 for each level and choose an OBS scene.");
+            return;
+        }
+        levels.insert(minimum, scene);
+    }
+    if (enabled && (levels.isEmpty() ||
+        (type == "bundled-mediamtx" && source.value("relayId").toString().isEmpty()) ||
+        (type != "obs" && type != "bundled-mediamtx" && source.value("url").toString().isEmpty()))) {
+        automationSyncStatus_->setText("Choose a bitrate source and add at least one level.");
+        return;
+    }
+    QJsonArray rows;
+    for (auto it = levels.cbegin(); it != levels.cend(); ++it)
+        rows.append(QJsonObject{{"minKbps", it.key()}, {"scene", it.value()}});
+    automationDraft_ = QJsonObject{
+        {"source", source}, {"levels", rows}, {"bitrateEnabled", enabled}, {"stableSeconds", automationDelay_->value()},
+        {"stopAfterRaid", automationRaid_->isChecked()}, {"closeAfterStream", automationClose_->isChecked()}
+    };
+    editingAutomationForm_ = false;
+    persistAutomation();
+    syncAutomationDraft();
+}
+
+void CreatoraCompanion::receiveAutomation(const QJsonObject &message)
+{
+    const auto version = message.value("version").toDouble(-1);
+    if (version < receivedAutomationVersion_) return;
+    receivedAutomationVersion_ = version;
+    const auto cloud = message.value("cloud").toObject();
+    automationEditable_ = message.value("editable").toBool();
+    automationCloud_ = cloud;
+    automationResyncRequested_ = false;
+    automationRelayRefresh_ = message.value("relayRefresh").toBool();
+    automationManualSync_ = message.value("manualSync").toBool();
+    automationRelays_ = message.value("relays").toArray();
+    updateAutomationRelays(automationRelay_->currentData().toString());
+    automationSaving_ = false;
+    automationSyncTimeout_.stop();
+    automationSave_->setEnabled(true);
+    auto effective = message.value("settings").toObject();
+    if (!message.contains("editable")) {
+        effective.insert("source", QJsonObject{{"type", "obs"}});
+        effective.insert("levels", QJsonArray{
+            QJsonObject{{"minKbps", 0}, {"scene", effective.value("offlineScene")}},
+            QJsonObject{{"minKbps", effective.value("offlineKbps").toInt() + 1}, {"scene", effective.value("lowScene")}},
+            QJsonObject{{"minKbps", effective.value("lowKbps")}, {"scene", effective.value("normalScene")}}
+        });
+    }
+    if (effective != automation_) {
+        automation_ = effective;
+        resetBitrate();
+    }
+    if (!automationEditable_) {
+        warnAutomationSync(message.contains("editable") ? "Automation is assigned to another OBS device. Change the device in Creatora."
+                                                         : "This Creatora server does not support editing from OBS.");
+        return;
+    }
+    syncAutomationDraft();
+}
+
+void CreatoraCompanion::syncAutomationDraft()
+{
+    if (!helloAccepted_ || !automationEditable_ || automationCloud_.isEmpty()) {
+        warnAutomationSync("Local settings will sync after connecting to Creatora.");
+        return;
+    }
+    if (!automationDraft_.isEmpty() &&
+        comparableAutomation(automationDraft_) == comparableAutomation(automationCloud_) &&
+        !automationCloud_.value("deviceId").toString().isEmpty()) automationDraft_ = {};
+    if (automationDraft_.isEmpty()) {
+        automationNeedsResync_ = false;
+        automationResync_->hide();
+        automationSyncStatus_->setToolTip({});
+        if (!editingAutomationForm_) {
+            automationBase_ = automationCloud_;
+            showAutomationForm(automationBase_);
+        }
+        persistAutomation();
+        automationSyncStatus_->setText(editingAutomationForm_ ? "Unsaved edits. Save to sync with Creatora." : "Synced with Creatora.");
+        return;
+    }
+    const auto version = automationCloud_.value("version").toDouble();
+    const bool changedInCloud = automationBase_.isEmpty()
+        ? version != 0 || !automationCloud_.value("deviceId").toString().isEmpty()
+        : comparableAutomation(automationBase_) != comparableAutomation(automationCloud_);
+    if (changedInCloud) {
+        warnAutomationSync("Local and cloud settings differ.", true);
+        return;
+    }
+    if (automationNeedsResync_) return;
+    QJsonObject write = automationDraft_;
+    write.insert("version", version);
+    const auto json = QJsonDocument(QJsonObject{{"type", "stream.automation.update"}, {"settings", write}})
+                          .toJson(QJsonDocument::Compact);
+    if (json.size() > 8192) {
+        warnAutomationSync("Shorten the scene names or statistics URL before syncing.");
+        return;
+    }
+    automationSaving_ = true;
+    automationSave_->setEnabled(false);
+    automationResync_->hide();
+    automationSyncStatus_->setText("Syncing with Creatora…");
+    automationSyncTimeout_.start(12000);
+    socket_.sendTextMessage(QString::fromUtf8(json));
+}
+
+void CreatoraCompanion::requestAutomationSync()
+{
+    if (deviceId_.isEmpty()) return warnAutomationSync("Pair this OBS with Creatora first.");
+    automationNeedsResync_ = false;
+    automationResyncRequested_ = true;
+    automationSaving_ = true;
+    automationSave_->setEnabled(false);
+    automationResync_->hide();
+    automationSyncStatus_->setText("Resyncing with Creatora…");
+    automationSyncTimeout_.start(12000);
+    if (!helloAccepted_ || socket_.state() != QAbstractSocket::ConnectedState) connectNow();
+    else if (automationManualSync_) socket_.sendTextMessage(QStringLiteral("{\"type\":\"stream.automation.request\"}"));
+    else socket_.close();
+}
+
+void CreatoraCompanion::warnAutomationSync(const QString &details, bool conflict)
+{
+    automationSyncTimeout_.stop();
+    automationSaving_ = false;
+    automationNeedsResync_ = true;
+    automationResyncRequested_ = false;
+    automationSave_->setEnabled(true);
+    automationSyncStatus_->setText(conflict ? "⚠ Settings differ." : "⚠ Settings are not synced.");
+    automationSyncStatus_->setToolTip(details);
+    automationResync_->setToolTip(details);
+    automationResync_->setMenu(conflict ? automationConflictMenu_ : nullptr);
+    automationResync_->show();
+}
+
+void CreatoraCompanion::resetBitrate()
+{
+    bitrateClock_.invalidate();
+    cloudSampleWait_.invalidate();
+    ++statsGeneration_;
+    socket_.cancel(statsReply_);
+    statsReply_ = 0;
+    bitrateSwitcher_ = {};
+}
+
+void CreatoraCompanion::sampleBitrate()
+{
+    const bool enabled = helloAccepted_ && automation_.value("bitrateEnabled").toBool() &&
+        grantedPermissions_.contains(QJsonValue(QStringLiteral("scene.switch")));
+    if (!enabled || !obs_frontend_streaming_active()) {
+        if (bitrateClock_.isValid() || cloudSampleWait_.isValid() || statsReply_) resetBitrate();
+        const bool streamEndEnabled = helloAccepted_ &&
+            (automation_.value("stopAfterRaid").toBool() || automation_.value("closeAfterStream").toBool());
+        automationStatus_->setText(enabled ? "Waiting for OBS to stream." : streamEndEnabled
+            ? "Stream-end automation enabled. Bitrate switching is off."
+            : "Bitrate switching is off.");
+        return;
+    }
+    const auto source = automation_.value("source").toObject();
+    const auto type = source.value("type").toString();
+    if (type == "bundled-mediamtx") {
+        if (cloudSampleWait_.isValid() && cloudSampleWait_.elapsed() < 3500) return;
+        if (cloudSampleWait_.isValid()) sampleUnavailable("Creatora MediaMTX statistics unavailable.");
+        cloudSampleWait_.start();
+        const QJsonObject request{{"type", "stream.sample.request"}, {"id", double(++sampleId_)}};
+        socket_.sendTextMessage(QString::fromUtf8(QJsonDocument(request).toJson(QJsonDocument::Compact)));
+        return;
+    }
+    if (type != "obs") {
+        if (!statsReply_) sampleExternal(source);
+        return;
+    }
+    obs_output_t *output = obs_frontend_get_streaming_output();
+    if (!output) return sampleUnavailable("OBS output statistics unavailable.");
+    const auto bytes = obs_output_get_total_bytes(output);
+    const bool reconnecting = obs_output_reconnecting(output);
+    obs_output_release(output);
+    if (reconnecting) {
+        bitrateClock_.invalidate();
+        return applyBitrate(0);
+    }
+    sampleCounter(bytes);
+}
+
+void CreatoraCompanion::sampleCounter(quint64 bytes)
+{
+    const auto elapsed = bitrateClock_.isValid() ? bitrateClock_.elapsed() : 0;
+    const auto previousBytes = lastOutputBytes_;
+    bitrateClock_.start();
+    lastOutputBytes_ = bytes;
+    if (elapsed < 500 || elapsed > 4000 || bytes < previousBytes) {
+        bitrateSwitcher_.interrupt();
+        return;
+    }
+    applyBitrate(double(bytes - previousBytes) * 8 / double(elapsed));
+}
+
+void CreatoraCompanion::sampleUnavailable(const QString &status)
+{
+    bitrateClock_.invalidate();
+    bitrateSwitcher_.interrupt();
+    automationStatus_->setText(status);
+}
+
+void CreatoraCompanion::sampleMediaMtx(const QJsonObject &sample)
+{
+    const auto online = sample.value("online");
+    if (online.isBool() && !online.toBool()) {
+        bitrateClock_.invalidate();
+        return applyBitrate(0);
+    }
+    const auto bytes = sample.value("bytes").toDouble(-1);
+    if (online.toBool() && bytes >= 0 && bytes <= 9007199254740991.0 && std::floor(bytes) == bytes)
+        return sampleCounter(quint64(bytes));
+    sampleUnavailable("MediaMTX statistics unavailable.");
+}
+
+void CreatoraCompanion::sampleExternal(const QJsonObject &source)
+{
+    if (approvedStatsEndpoint_.isEmpty() || statsEndpointKey(source) != approvedStatsEndpoint_)
+        return sampleUnavailable("Allow the statistics URL on this computer to start monitoring.");
+    QUrl url(source.value("url").toString(), QUrl::StrictMode);
+    if (!url.isValid() || url.host().isEmpty() || (url.scheme() != "https" && url.scheme() != "http"))
+        return sampleUnavailable("Invalid statistics URL.");
+    const auto credentials = url.userInfo().isEmpty() ? QString() : url.userName() + ':' + url.password();
+    if (!credentials.isEmpty() && url.scheme() != "https") return sampleUnavailable("Statistics credentials require HTTPS.");
+    const auto publisher = url.path().section('/', -1);
+    url.setUserInfo(QString());
+    QNetworkRequest request(url);
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+    request.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
+    request.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
+    request.setAttribute(QNetworkRequest::AuthenticationReuseAttribute, QNetworkRequest::Manual);
+    request.setRawHeader("Accept", "application/json");
+    if (!credentials.isEmpty()) request.setRawHeader("Authorization", "Basic " + credentials.toUtf8().toBase64());
+    statsReply_ = socket_.request(request, {}, 2500, 65536,
+        [this, generation = statsGeneration_, type = source.value("type").toString(), publisher](const CompanionResponse &reply) {
+        if (generation != statsGeneration_) return;
+        statsReply_ = 0;
+        if (!obs_frontend_streaming_active()) return;
+        const auto status = reply.status;
+        if (type == "mediamtx" && status == 404) return sampleMediaMtx({{"online", false}});
+        if (status != 200 || reply.networkError != QNetworkReply::NoError || reply.tooLarge)
+            return sampleUnavailable("External statistics unavailable.");
+        const auto data = reply.json.object();
+        if (type == "mediamtx") {
+            return sampleMediaMtx({{"online", data.value(data.contains("online") ? "online" : "ready")},
+                                   {"bytes", data.value(data.contains("inboundBytes") ? "inboundBytes" : "bytesReceived")}});
+        }
+        auto stats = data;
+        if (type == "belabox" && data.value("publishers").isObject()) {
+            const auto publishers = data.value("publishers").toObject();
+            if (publishers.isEmpty()) return applyBitrate(0);
+            if (publishers.contains(publisher)) stats = publishers.value(publisher).toObject();
+            else if (publishers.size() == 1) stats = publishers.begin().value().toObject();
+            else return sampleUnavailable("BELABOX statistics contain multiple feeds without a matching publisher.");
+        }
+        const auto kbps = stats.value("bitrate").toDouble(-1);
+        if (!std::isfinite(kbps) || kbps < 0 || (type == "belabox" && kbps == 1))
+            return sampleUnavailable("No usable bitrate in the external statistics.");
+        applyBitrate(kbps);
+    });
+}
+
+void CreatoraCompanion::applyBitrate(double kbps)
+{
+    const int delay = automation_.value("stableSeconds").toInt();
+    if (delay < 2 || delay > 60) return;
+    int band = -1;
+    QString scene;
+    for (const auto value : automation_.value("levels").toArray()) {
+        const auto level = value.toObject();
+        const int minimum = level.value("minKbps").toInt(-1);
+        if (minimum <= kbps && minimum > band) {
+            band = minimum;
+            scene = level.value("scene").toString();
+        }
+    }
+    if (band < 0 || scene.isEmpty()) {
+        bitrateSwitcher_ = {};
+        automationStatus_->setText(QString("%1 kbps · Below all configured levels").arg(kbps, 0, 'f', 0));
+        return;
+    }
+    automationStatus_->setText(QString("%1 kbps · %2").arg(kbps, 0, 'f', 0).arg(scene));
+    if (!bitrateSwitcher_.observe(band, delay)) return;
+    const auto result = switchScene(scene);
+    if (result == "ok") bitrateSwitcher_.applied = band;
+    else {
+        bitrateSwitcher_.interrupt();
+        automationStatus_->setText("Automatic scene switch failed: " + result);
+    }
+}
+
+void CreatoraCompanion::frontendEvent(enum obs_frontend_event event, void *data)
+{
+    auto *self = static_cast<CreatoraCompanion *>(data);
+    if (event == OBS_FRONTEND_EVENT_STREAMING_STARTED) {
+        self->streamStartedAtMs_ = QDateTime::currentMSecsSinceEpoch();
+        return;
+    }
+    if (event != OBS_FRONTEND_EVENT_STREAMING_STOPPED) return;
+    QTimer::singleShot(0, self, [self] {
+        self->resetBitrate();
+        if (self->shuttingDown_ || !self->helloAccepted_ || !self->automation_.value("closeAfterStream").toBool() ||
+            !self->grantedPermissions_.contains(QJsonValue(QStringLiteral("stream.control")))) return;
+        if (obs_frontend_streaming_active() || obs_frontend_recording_active() ||
+            obs_frontend_replay_buffer_active() || obs_frontend_virtualcam_active()) return;
+        if (auto *window = static_cast<QWidget *>(obs_frontend_get_main_window())) window->close();
+    });
+}
 bool CreatoraCompanion::isSecureEndpoint() const
 {
     const QUrl url(baseUrl_);
@@ -537,28 +1220,21 @@ void CreatoraCompanion::request(const QString &path, const QJsonObject &body,
     req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
     req.setRawHeader("Cache-Control", "no-store");
     if (!bearer.isEmpty()) req.setRawHeader("Authorization", "Bearer " + bearer.toUtf8());
-    auto *reply = network_.post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
-    auto *timeout = new QTimer(reply);
-    timeout->setSingleShot(true);
-    QObject::connect(timeout, &QTimer::timeout, reply, &QNetworkReply::abort);
-    timeout->start(12000);
-    QObject::connect(reply, &QNetworkReply::finished, this, [reply, done] {
-        const QByteArray bytes = reply->readAll();
-        int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    socket_.request(req, QJsonDocument(body).toJson(QJsonDocument::Compact), 12000, kMaxReplyBytes,
+        [done](const CompanionResponse &reply) {
+        const int status = reply.status;
         // Preserve HTTP response codes even if Qt reports an HTTP error.
         // For transport/TLS failures, surface the actual Qt error to the user.
-        if (bytes.size() > kMaxReplyBytes) {
+        if (reply.tooLarge) {
             done(0, {{"error", "response_too_large"},
                      {"message", "Server response exceeds 32 KiB"}});
         } else if (status == 0) {
             done(0, {{"error", "transport_error"},
-                     {"message", reply->errorString().left(240)},
-                     {"qt_network_error", static_cast<int>(reply->error())}});
+                     {"message", reply.error},
+                     {"qt_network_error", static_cast<int>(reply.networkError)}});
         } else {
-            const auto parsed = QJsonDocument::fromJson(bytes);
-            done(status, parsed.isObject() ? parsed.object() : QJsonObject{});
+            done(status, reply.json.object());
         }
-        reply->deleteLater();
     });
 }
 void CreatoraCompanion::startPairing()
@@ -599,6 +1275,7 @@ void CreatoraCompanion::startPairing()
             pairingId_ = data.value("pairing_id").toString();
             const QString code = data.value("user_code").toString();
             if (pairingId_.isEmpty() || code.isEmpty()) { setStatus("Invalid pairing response"); return; }
+            pairButton_->setEnabled(false);
             pairingCode_->setProperty("pairing_code", code);
             findChild<QPushButton *>("copyPairingCodeButton")->show();
             pairingCode_->setText("Open Creatora → Account → OBS Companion and enter code: " + code +
@@ -607,6 +1284,8 @@ void CreatoraCompanion::startPairing()
             pairingPoll_.start();
             QTimer::singleShot(5 * 60 * 1000, this, [this, id = pairingId_] {
                 if (pairingId_ == id) { pairingPoll_.stop(); pairingId_.clear(); verifier_.clear();
+                    pairButton_->setEnabled(true);
+                    pairingCode_->clear();
                     pairingCode_->setProperty("pairing_code", QString());
                     findChild<QPushButton *>("copyPairingCodeButton")->hide();
                     setStatus("Pairing expired"); }
@@ -617,35 +1296,44 @@ void CreatoraCompanion::pollPairing()
 {
     if (pairingId_.isEmpty() || verifier_.isEmpty()) { pairingPoll_.stop(); return; }
     request("/api/obs-companion/v1/pairing/poll", {{"pairing_id", pairingId_}, {"verifier", verifier_}},
-        [this](int status, QJsonObject data) {
+        [this, pairing = pairingId_](int status, QJsonObject data) {
+            if (pairing != pairingId_) return;
             if (status == 202 || status == 429 || status == 0) return;
             if (status != 200) { pairingPoll_.stop(); pairingId_.clear(); verifier_.clear();
+                pairButton_->setEnabled(true);
+                pairingCode_->clear();
                 pairingCode_->setProperty("pairing_code", QString());
                 findChild<QPushButton *>("copyPairingCodeButton")->hide();
                 setStatus("Pairing failed or expired"); return; }
             const auto device = data.value("device_id").toString();
             const auto token = data.value("access_token").toString();
             const auto refresh = data.value("refresh_token").toString();
-            if (device.isEmpty() || token.isEmpty() || refresh.isEmpty()) { setStatus("Invalid credentials"); return; }
             pairingPoll_.stop();
             pairingId_.clear(); verifier_.clear();
-            deviceId_ = device; accessToken_ = token; refreshToken_ = refresh;
-            if (!persistSecrets()) {
-                deviceId_.clear(); accessToken_.clear(); refreshToken_.clear();
-                setStatus("Secure credential storage unavailable. Pairing refused.");
-                return;
-            }
+            pairingCode_->clear();
             pairingCode_->setProperty("pairing_code", QString());
             findChild<QPushButton *>("copyPairingCodeButton")->hide();
-            pairingCode_->setText("Paired; click Connect to enable remote control.");
-            setStatus("Paired (disconnected)");
+            if (device.isEmpty() || token.isEmpty() || refresh.isEmpty()) {
+                pairButton_->setEnabled(true);
+                setStatus("Invalid credentials");
+                return;
+            }
+            persistSecrets(data, [this, device, token, refresh](bool saved) {
+                pairButton_->setEnabled(true);
+                if (!saved) { setStatus("Secure credential storage unavailable. Pairing refused."); return; }
+                deviceId_ = device; accessToken_ = token; refreshToken_ = refresh;
+                if (!automationDraft_.isEmpty()) persistAutomation();
+                setStatus("Paired (disconnected)");
+            });
         });
 }
 void CreatoraCompanion::connectNow()
 {
+    if (shuttingDown_) return;
     if (refreshToken_.isEmpty() || deviceId_.isEmpty()) { setStatus("Pair OBS first"); return; }
     if (!isSecureEndpoint()) { setStatus("HTTPS URL required"); return; }
     desiredConnected_ = true;
+    setStatus("Connecting…");
     retryTimer_.stop();
     refreshCredentials(true);
 }
@@ -654,8 +1342,9 @@ void CreatoraCompanion::refreshCredentials(bool andConnect)
     if (refreshing_ || refreshToken_.isEmpty()) return;
     refreshing_ = true;
     request("/api/obs-companion/v1/device/refresh", {{"device_id", deviceId_}, {"refresh_token", refreshToken_}},
-        [this, andConnect](int status, QJsonObject data) {
+        [this, andConnect, device = deviceId_, token = refreshToken_](int status, QJsonObject data) {
             refreshing_ = false;
+            if (device != deviceId_ || token != refreshToken_) return;
             if (status == 401 || status == 403) {
                 desiredConnected_ = false;
                 socket_.close();
@@ -663,8 +1352,8 @@ void CreatoraCompanion::refreshCredentials(bool andConnect)
                 setStatus("Device revoked or credentials expired; pair again");
                 return;
             }
-            if (!desiredConnected_) return;
             if (status != 200) {
+                if (!desiredConnected_) return;
                 setStatus("Secure token refresh failed; remote control unavailable");
                 if (desiredConnected_) retryTimer_.start(10000);
                 return;
@@ -672,18 +1361,26 @@ void CreatoraCompanion::refreshCredentials(bool andConnect)
             const QString access = data.value("access_token").toString();
             const QString refresh = data.value("refresh_token").toString();
             if (access.isEmpty() || refresh.isEmpty()) { setStatus("Invalid token response"); return; }
-            accessToken_ = access; refreshToken_ = refresh;
-            if (!persistSecrets()) {
-                desiredConnected_ = false;
-                socket_.close();
-                setStatus("Could not store rotated credentials securely");
-                return;
-            }
-            if (andConnect && desiredConnected_) openSocket();
-            else if (desiredConnected_ && socket_.state() == QAbstractSocket::ConnectedState) {
-                // Never continue a live session under credentials that may have been revoked.
-                socket_.close();
-            }
+            refreshing_ = true;
+            persistSecrets({{"device_id", device}, {"access_token", access}, {"refresh_token", refresh}},
+                [this, device, token, access, refresh, andConnect](bool saved) {
+                    if (device != deviceId_ || token != refreshToken_) return;
+                    refreshing_ = false;
+                    if (!saved) {
+                        desiredConnected_ = false;
+                        socket_.close();
+                        setStatus("Could not store rotated credentials securely");
+                        return;
+                    }
+                    accessToken_ = access; refreshToken_ = refresh;
+                    if (desiredConnected_ && (andConnect || socket_.state() == QAbstractSocket::UnconnectedState)) {
+                        retryTimer_.stop();
+                        openSocket();
+                    } else if (desiredConnected_ && socket_.state() == QAbstractSocket::ConnectedState) {
+                        // Never continue a live session under credentials that may have been revoked.
+                        socket_.close();
+                    }
+                });
         });
 }
 void CreatoraCompanion::openSocket()
@@ -726,18 +1423,16 @@ void CreatoraCompanion::processCommand(const QJsonObject &message)
     bool ok = false;
     QString reason = "unsupported_action";
     if (action == "scene.switch") {
-        const QString name = args.value("scene").toString();
-        if (!name.isEmpty() && name.size() <= 256) {
-            QByteArray utf8 = name.toUtf8();
-            obs_source_t *source = obs_get_source_by_name(utf8.constData());
-            if (source) {
-                if (obs_source_get_type(source) == OBS_SOURCE_TYPE_SCENE) {
-                    obs_frontend_set_current_scene(source);
-                    ok = true; reason = "ok";
-                } else reason = "not_a_scene";
-                obs_source_release(source);
-            } else reason = "scene_not_found";
-        } else reason = "invalid_scene";
+        reason = switchScene(args.value("scene").toString());
+        ok = reason == "ok";
+    } else if (action == "stream.stop") {
+        const auto raidOccurredAt = args.value("raidOccurredAtMs").toDouble();
+        if (!grantedPermissions_.contains(QJsonValue(QStringLiteral("stream.control"))))
+            reason = "permission_denied";
+        else if (!automation_.value("stopAfterRaid").toBool()) reason = "raid_stop_disabled";
+        else if (raidOccurredAt <= 0 || raidOccurredAt < streamStartedAtMs_) reason = "raid_from_previous_stream";
+        else if (!obs_frontend_streaming_active()) reason = "not_streaming";
+        else { obs_frontend_streaming_stop(); ok = true; reason = "ok"; }
     } else if (action == "input.mute") {
         const QString name = args.value("input").toString();
         if (!name.isEmpty() && name.size() <= 256 && args.value("muted").isBool()) {
@@ -802,7 +1497,7 @@ void CreatoraCompanion::captureScreenshot(const QString &id, qint64 expiry, cons
         obs_source_release(held);
     });
     if (!needsWarmup) {
-        takeScreenshot(id, expiry, args);
+        takeScreenshot(id, expiry, args, showing);
         return;
     }
 
@@ -811,92 +1506,86 @@ void CreatoraCompanion::captureScreenshot(const QString &id, qint64 expiry, cons
     QTimer::singleShot(sourceWarmupMs, this, [this, id, expiry, args, showing, endpoint = baseUrl_] {
         if (endpoint != baseUrl_) { sendResult(id, false, "Companion server changed"); return; }
         if (obs_source_removed(showing.get())) { sendResult(id, false, "Source not found"); return; }
-        takeScreenshot(id, expiry, args);
+        takeScreenshot(id, expiry, args, showing);
     });
 }
 
-void CreatoraCompanion::takeScreenshot(const QString &id, qint64 expiry, const QJsonObject &args)
+void CreatoraCompanion::takeScreenshot(const QString &id, qint64 expiry, const QJsonObject &args,
+                                        std::shared_ptr<obs_source_t> showing)
 {
-    auto fail = [this, id](const QString &reason) {
-        blog(LOG_WARNING, "[Creatora] Polaroid: %s", reason.toUtf8().constData());
-        sendResult(id, false, reason.left(100));
-    };
-    if (expiry <= QDateTime::currentMSecsSinceEpoch()) { fail("Command expired"); return; }
-    if (socket_.state() != QAbstractSocket::ConnectedState || !desiredConnected_) {
-        fail("Companion disconnected"); return;
-    }
-    if (!isSecureEndpoint()) { fail("Invalid HTTPS server"); return; }
-
-    // Data URLs never appear in diagnostics or retained settings.
-    QString error;
-    QJsonObject captured = obsScreenshot(args, error);
-    if (!error.isEmpty()) { fail(error); return; }
-    const QString mime = args.value("image_format").toString() == "jpeg" ? "image/jpeg" : "image/png";
-    QString data = captured.value("imageData").toString();
-    captured = {};
-    const QString prefix = "data:" + mime + ";base64,";
-    if (!data.startsWith(prefix)) { fail("Invalid screenshot image"); return; }
-    const QString encoded = data.mid(prefix.size());
-    if (encoded.isEmpty() || encoded.size() > ((kMaxScreenshotBytes + 2) / 3) * 4 + 4) {
-        fail("Screenshot exceeds 2 MB"); return;
-    }
-    const QByteArray bytes = QByteArray::fromBase64(encoded.toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
-    if (bytes.isEmpty()) { fail("Invalid screenshot image"); return; }
-    if (bytes.size() > kMaxScreenshotBytes) { fail("Screenshot exceeds 2 MB"); return; }
+    if (expiry <= QDateTime::currentMSecsSinceEpoch()) { sendResult(id, false, "Command expired"); return; }
+    if (!helloAccepted_ || !desiredConnected_ || shuttingDown_) return;
+    if (screenshotPending_) { sendResult(id, false, "Another screenshot is in progress"); return; }
+    if (!isSecureEndpoint()) { sendResult(id, false, "Invalid HTTPS server"); return; }
 
     QUrl base(baseUrl_);
-    // Preserve configured origin, not any path supplied by the remote command.
     base.setPath(args.value("upload_path").toString());
     base.setQuery(QString());
     base.setFragment(QString());
-    if (base.scheme() != "https") { fail("Invalid HTTPS server"); return; }
-
-    QNetworkRequest req(base);
-    req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
-    req.setRawHeader("Cache-Control", "no-store");
-    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
-    // One-time capture token only. Do NOT send companion bearer access token.
-    QByteArray body = QJsonDocument(QJsonObject{
-        {"upload_token", args.value("upload_token")},
-        {"mime_type", mime}, {"data", data}
-    }).toJson(QJsonDocument::Compact);
-    data.clear();
-    auto send = std::make_shared<std::function<void(int)>>();
-    const QPointer<CreatoraCompanion> self(this);
-    *send = [this, self, req, body = std::move(body), id, expiry, send](int attempt) mutable {
-        if (!self) return;
-        if (QDateTime::currentMSecsSinceEpoch() >= expiry) {
-            sendResult(id, false, "Upload expired");
-            QTimer::singleShot(0, this, [send] { *send = {}; }); return;
-        }
-        auto *reply = network_.post(req, body);
-        auto *timeout = new QTimer(reply);
-        timeout->setSingleShot(true);
-        connect(timeout, &QTimer::timeout, reply, &QNetworkReply::abort);
-        timeout->start(10000);
-        connect(reply, &QNetworkReply::finished, reply, [this, self, reply, id, expiry, attempt, send]() {
-            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-            const bool transportFailure = status == 0;
-            const bool retryable = transportFailure || (status >= 500 && status <= 599);
-            reply->deleteLater();
-            if (!self) { *send = {}; return; }
-            if (status == 204 || (status >= 200 && status < 300)) {
-                sendResult(id, true, "");
-            } else if (retryable && attempt == 0 && QDateTime::currentMSecsSinceEpoch() < expiry) {
-                (*send)(1);
-            } else {
-                const QString reason = status == 410 ? "Upload expired" :
-                    status == 0 ? "Upload failed (network)" :
-                    QString("Upload failed (HTTP %1)").arg(status);
-                blog(LOG_WARNING, "[Creatora] Polaroid: upload failed with HTTP %d", status);
-                sendResult(id, false, reason.left(100));
+    QNetworkRequest request(base);
+    request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+    request.setRawHeader("Cache-Control", "no-store");
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+    screenshotPending_ = true;
+    const auto session = fileSession_;
+    QMetaObject::invokeMethod(background_, [this, id, expiry, args, request, session, showing = std::move(showing)] {
+        if (QThread::currentThread()->isInterruptionRequested()) return;
+        QString error;
+        QByteArray body;
+        if (expiry <= QDateTime::currentMSecsSinceEpoch()) error = "Command expired";
+        else if (obs_source_removed(showing.get())) error = "Source not found";
+        else {
+            // The OBS screenshot API renders with its own graphics context.
+            const auto captured = obsScreenshot(args, error);
+            const QString data = captured.value("imageData").toString();
+            const QString mime = args.value("image_format").toString() == "jpeg" ? "image/jpeg" : "image/png";
+            const QString prefix = "data:" + mime + ";base64,";
+            if (error.isEmpty() && !data.startsWith(prefix)) error = "Invalid screenshot image";
+            if (error.isEmpty()) {
+                const auto encoded = QStringView(data).sliced(prefix.size());
+                if (encoded.isEmpty() || encoded.size() > ((kMaxScreenshotBytes + 2) / 3) * 4 + 4)
+                    error = "Screenshot exceeds 2 MB";
+                else {
+                    const QByteArray bytes = QByteArray::fromBase64(encoded.toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
+                    if (bytes.isEmpty() || bytes.size() > kMaxScreenshotBytes) error = "Invalid screenshot image";
+                }
             }
-            if (!(retryable && attempt == 0 && QDateTime::currentMSecsSinceEpoch() < expiry &&
-                  !(status >= 200 && status < 300)))
-                QTimer::singleShot(0, this, [send] { *send = {}; });
-        });
-    };
-    (*send)(0);
+            if (error.isEmpty()) body = QJsonDocument(QJsonObject{
+                {"upload_token", args.value("upload_token")}, {"mime_type", mime}, {"data", data}
+            }).toJson(QJsonDocument::Compact);
+        }
+        QMetaObject::invokeMethod(this, [this, id, expiry, request, session, body, error, showing] {
+            screenshotPending_ = false;
+            if (shuttingDown_ || session != fileSession_ || !helloAccepted_) return;
+            if (!error.isEmpty()) {
+                blog(LOG_WARNING, "[Creatora] Polaroid: %s", error.toUtf8().constData());
+                sendResult(id, false, error.left(100));
+                return;
+            }
+            uploadScreenshot(request, body, id, expiry, session, true);
+        }, Qt::QueuedConnection);
+    }, Qt::QueuedConnection);
+}
+
+void CreatoraCompanion::uploadScreenshot(const QNetworkRequest &request, const QByteArray &body, const QString &id,
+                                          qint64 expiry, quint64 session, bool retry)
+{
+    if (!helloAccepted_ || session != fileSession_ || socket_.state() != QAbstractSocket::ConnectedState) return;
+    if (expiry <= QDateTime::currentMSecsSinceEpoch()) { sendResult(id, false, "Upload expired"); return; }
+    socket_.request(request, body, 10000, kMaxReplyBytes,
+        [this, request, body, id, expiry, session, retry](const CompanionResponse &reply) {
+        if (session != fileSession_ || !helloAccepted_) return;
+        const int status = reply.status;
+        if (status >= 200 && status < 300) sendResult(id, true, "");
+        else if (retry && (status == 0 || (status >= 500 && status <= 599)) && QDateTime::currentMSecsSinceEpoch() < expiry)
+            uploadScreenshot(request, body, id, expiry, session, false);
+        else {
+            const QString reason = status == 410 ? "Upload expired" : status == 0 ? "Upload failed (network)"
+                                                                                 : QString("Upload failed (HTTP %1)").arg(status);
+            blog(LOG_WARNING, "[Creatora] Polaroid: upload failed with HTTP %d", status);
+            sendResult(id, false, reason);
+        }
+    });
 }
 
 QJsonArray CreatoraCompanion::allowedFileInventory() const
@@ -910,88 +1599,138 @@ QJsonArray CreatoraCompanion::allowedFileInventory() const
     return files;
 }
 
-void CreatoraCompanion::refreshAllowedFileWatcher()
+void CreatoraCompanion::beginAllowedFileIo()
 {
-    if (!fileWatcher_.files().isEmpty()) fileWatcher_.removePaths(fileWatcher_.files());
-    if (!fileWatcher_.directories().isEmpty()) fileWatcher_.removePaths(fileWatcher_.directories());
-    QStringList files, directories;
-    for (int index = 0; index < allowedFilesList_->count(); ++index) {
-        const QFileInfo info(allowedFilesList_->item(index)->data(Qt::UserRole + 1).toString());
-        if (info.exists()) files.append(info.absoluteFilePath());
-        if (!directories.contains(info.absolutePath())) directories.append(info.absolutePath());
-    }
-    if (!files.isEmpty()) fileWatcher_.addPaths(files);
-    if (!directories.isEmpty()) fileWatcher_.addPaths(directories);
+#ifdef Q_OS_WIN
+    const QMutexLocker lock(&allowedFileIoMutex_);
+    allowedFileIoThread_ = OpenThread(THREAD_TERMINATE, FALSE, GetCurrentThreadId());
+#endif
+}
+
+void CreatoraCompanion::endAllowedFileIo()
+{
+#ifdef Q_OS_WIN
+    const QMutexLocker lock(&allowedFileIoMutex_);
+    if (allowedFileIoThread_) CloseHandle(allowedFileIoThread_);
+    allowedFileIoThread_ = nullptr;
+#endif
 }
 
 void CreatoraCompanion::sendAllowedFileValues()
 {
-    if (!helloAccepted_ || socket_.state() != QAbstractSocket::ConnectedState) return;
+    if (!helloAccepted_ || socket_.state() != QAbstractSocket::ConnectedState || fileReadPending_ ||
+        !grantedPermissions_.contains(QJsonValue(QStringLiteral("file.read")))) return;
+    QList<QPair<QString, QString>> paths;
     for (int index = 0; index < allowedFilesList_->count(); ++index) {
         const auto *item = allowedFilesList_->item(index);
-        const QString id = item->data(Qt::UserRole).toString();
-        QFile file(item->data(Qt::UserRole + 1).toString());
-        QString content, error;
-        if (!file.open(QIODevice::ReadOnly)) error = "File is unavailable";
-        else {
-            QByteArray bytes = file.read(24000);
-            if (!file.atEnd()) bytes.append("\n…");
-            content = QString::fromUtf8(bytes);
-            content.remove(QRegularExpression("[\\x{0000}-\\x{0008}\\x{000B}\\x{000C}\\x{000E}-\\x{001F}\\x{007F}]"));
-            if (content.size() > 6000) content = content.left(5999) + QStringLiteral("…");
-        }
-        const QByteArray digest = QCryptographicHash::hash((content + QChar(0) + error).toUtf8(), QCryptographicHash::Sha256);
-        if (lastFileHashes_.value(id) == digest) continue;
-        QJsonObject value{{"type", "file.value"}, {"id", id}, {"content", content}, {"error", error},
-                          {"updated_at", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)}};
-        QByteArray payload = QJsonDocument(value).toJson(QJsonDocument::Compact);
-        while (payload.size() > 7500 && !content.isEmpty()) {
-            content.chop(std::min<qsizetype>(256, content.size()));
-            value.insert("content", content + QStringLiteral("…"));
-            payload = QJsonDocument(value).toJson(QJsonDocument::Compact);
-        }
-        if (payload.size() > 7500) continue;
-        socket_.sendTextMessage(QString::fromUtf8(payload));
-        lastFileHashes_.insert(id, digest);
+        paths.append({item->data(Qt::UserRole).toString(), item->data(Qt::UserRole + 1).toString()});
     }
+    if (paths.isEmpty()) return;
+    fileReadPending_ = true;
+    const auto session = fileSession_;
+    const auto previousHashes = lastFileHashes_;
+    QMetaObject::invokeMethod(background_, [this, paths, session, previousHashes] {
+        beginAllowedFileIo();
+        const auto finish = qScopeGuard([this] { endAllowedFileIo(); });
+        QHash<QString, QPair<QByteArray, QString>> updates;
+        static const QRegularExpression controls("[\\x{0000}-\\x{0008}\\x{000B}\\x{000C}\\x{000E}-\\x{001F}\\x{007F}]");
+        for (const auto &[id, path] : paths) {
+            if (QThread::currentThread()->isInterruptionRequested()) break;
+            QFile file(path);
+            QString content, error;
+            if (!QFileInfo(path).isFile() || !file.open(QIODevice::ReadOnly)) error = "File is unavailable";
+            else {
+                const QByteArray bytes = file.read(24001);
+                content = QString::fromUtf8(bytes.left(24000));
+                if (bytes.size() > 24000) content.append("\n…");
+                content.remove(controls);
+                if (content.size() > 6000) content = content.left(5999) + QStringLiteral("…");
+            }
+            const auto digest = QCryptographicHash::hash((content + QChar(0) + error).toUtf8(), QCryptographicHash::Sha256);
+            if (previousHashes.value(id) == digest) continue;
+            QJsonObject value{{"type", "file.value"}, {"id", id}, {"content", content}, {"error", error},
+                              {"updated_at", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)}};
+            auto payload = QJsonDocument(value).toJson(QJsonDocument::Compact);
+            while (payload.size() > 7500 && !content.isEmpty()) {
+                content.chop(std::min<qsizetype>(256, content.size()));
+                value.insert("content", content + QStringLiteral("…"));
+                payload = QJsonDocument(value).toJson(QJsonDocument::Compact);
+            }
+            if (payload.size() <= 7500) updates.insert(id, {digest, QString::fromUtf8(payload)});
+        }
+        QMetaObject::invokeMethod(this, [this, session, updates] {
+            fileReadPending_ = false;
+            if (shuttingDown_ || session != fileSession_ || !helloAccepted_ ||
+                socket_.state() != QAbstractSocket::ConnectedState) return;
+            for (auto update = updates.cbegin(); update != updates.cend(); ++update) {
+                socket_.sendTextMessage(update.value().second);
+                lastFileHashes_.insert(update.key(), update.value().first);
+            }
+        }, Qt::QueuedConnection);
+    }, Qt::QueuedConnection);
 }
 
 void CreatoraCompanion::loadSettings()
 {
-    auto settings = companionSettings();
-    if (!settings) return;
-    baseUrl_ = settings->value("url", baseUrl_).toString();
-    // Older releases saved the test server. Switch only unpaired instances:
-    // a paired device has server-bound credentials and must be unpaired first.
-    const QString previousUrl = baseUrl_.trimmed().remove(QRegularExpression("/+$"));
-    if (previousUrl == QLatin1String("https://aattest.akurosia.de") &&
-        settings->value("encrypted_credentials").toByteArray().isEmpty()) {
-        baseUrl_ = QStringLiteral("https://creatora.org");
-        settings->setValue("url", baseUrl_);
-        settings->sync();
-        blog(LOG_INFO, "[Creatora] Replaced legacy unpaired test URL with production URL");
-    }
-    // Security by default: missing setting means auto-connect off.
-    autoConnect_->setChecked(settings->value("auto_connect", false).toBool());
-    const QJsonDocument files = QJsonDocument::fromJson(settings->value("allowed_files").toByteArray());
-    for (const auto value : files.array()) {
-        const QJsonObject file = value.toObject();
-        const QString id = file.value("id").toString(), path = file.value("path").toString();
-        if (QUuid(id).isNull() || path.isEmpty() || allowedFilesList_->count() >= 20) continue;
-        const QString storedName = file.value("name").toString().trimmed().left(100);
-        auto *item = new QListWidgetItem(allowedFilesList_);
-        item->setData(Qt::UserRole, id);
-        item->setData(Qt::UserRole + 1, path);
-        setAllowedFileLabel(item, storedName.isEmpty() ? QFileInfo(path).fileName() : storedName, path);
-    }
-    loadSecrets();
+    setEnabled(false);
+    QMetaObject::invokeMethod(background_, [this, defaultUrl = baseUrl_] {
+        QString url = defaultUrl;
+        QJsonArray files;
+        QJsonObject credentials, automation;
+        bool autoConnect = false;
+        if (auto settings = companionSettings()) {
+            url = settings->value("url", url).toString();
+            const auto encryptedCredentials = settings->value("encrypted_credentials").toByteArray();
+            const QString previousUrl = url.trimmed().remove(QRegularExpression("/+$"));
+            if (previousUrl == QLatin1String("https://aattest.akurosia.de") && encryptedCredentials.isEmpty()) {
+                url = QStringLiteral("https://creatora.org");
+                settings->setValue("url", url);
+                settings->sync();
+                blog(LOG_INFO, "[Creatora] Replaced legacy unpaired test URL with production URL");
+            }
+            autoConnect = settings->value("auto_connect", false).toBool();
+            files = QJsonDocument::fromJson(settings->value("allowed_files").toByteArray()).array();
+            if (!encryptedCredentials.isEmpty())
+                credentials = QJsonDocument::fromJson(unprotect(QByteArray::fromBase64(encryptedCredentials))).object();
+            const auto encryptedAutomation = settings->value("encrypted_automation").toByteArray();
+            if (!encryptedAutomation.isEmpty())
+                automation = QJsonDocument::fromJson(unprotect(QByteArray::fromBase64(encryptedAutomation))).object();
+        }
+        QMetaObject::invokeMethod(this, [this, url, autoConnect, files, credentials, automation] {
+            if (shuttingDown_) return;
+            baseUrl_ = url;
+            urlInput_->setText(url);
+            const QSignalBlocker block(autoConnect_);
+            autoConnect_->setChecked(autoConnect);
+            for (const auto value : files) {
+                const auto file = value.toObject();
+                const QString id = file.value("id").toString(), path = file.value("path").toString();
+                if (QUuid(id).isNull() || path.isEmpty() || allowedFilesList_->count() >= 20) continue;
+                const QString name = file.value("name").toString().trimmed().left(100);
+                auto *item = new QListWidgetItem(allowedFilesList_);
+                item->setData(Qt::UserRole, id);
+                item->setData(Qt::UserRole + 1, path);
+                setAllowedFileLabel(item, name.isEmpty() ? QFileInfo(path).fileName() : name, path);
+            }
+            deviceId_ = credentials.value("device_id").toString();
+            accessToken_ = credentials.value("access_token").toString();
+            refreshToken_ = credentials.value("refresh_token").toString();
+            if (automation.value("deviceId").toString() == deviceId_ && automation.value("server").toString() == baseUrl_) {
+                automationBase_ = automation.value("base").toObject();
+                automationDraft_ = automation.value("draft").toObject();
+                approvedStatsEndpoint_ = automation.value("approvedEndpoint").toString();
+            }
+            showAutomationForm(automationDraft_.isEmpty() ? automationBase_ : automationDraft_);
+            setEnabled(true);
+            setStatus(deviceId_.isEmpty() ? "Not paired" : "Paired · disconnected");
+            if (autoConnect && !refreshToken_.isEmpty())
+                QTimer::singleShot(1500, this, &CreatoraCompanion::connectNow);
+        }, Qt::QueuedConnection);
+    }, Qt::QueuedConnection);
 }
+
 void CreatoraCompanion::saveSettings()
 {
-    auto settings = companionSettings();
-    if (!settings) return;
-    settings->setValue("url", baseUrl_);
-    settings->setValue("auto_connect", autoConnect_->isChecked());
     QJsonArray files;
     for (int index = 0; index < allowedFilesList_->count(); ++index) {
         const auto *item = allowedFilesList_->item(index);
@@ -999,41 +1738,64 @@ void CreatoraCompanion::saveSettings()
                                  {"name", item->data(Qt::UserRole + 2).toString()},
                                  {"path", item->data(Qt::UserRole + 1).toString()}});
     }
-    settings->setValue("allowed_files", QJsonDocument(files).toJson(QJsonDocument::Compact));
+    QMetaObject::invokeMethod(background_, [url = baseUrl_, autoConnect = autoConnect_->isChecked(), files] {
+        if (auto settings = companionSettings()) {
+            settings->setValue("url", url);
+            settings->setValue("auto_connect", autoConnect);
+            settings->setValue("allowed_files", QJsonDocument(files).toJson(QJsonDocument::Compact));
+        }
+    }, Qt::QueuedConnection);
 }
-bool CreatoraCompanion::persistSecrets()
+
+void CreatoraCompanion::persistSecrets(const QJsonObject &data, std::function<void(bool)> done)
 {
-    QJsonObject data{{"device_id", deviceId_}, {"access_token", accessToken_}, {"refresh_token", refreshToken_}};
-    QByteArray cipher = protect(QJsonDocument(data).toJson(QJsonDocument::Compact));
-    if (cipher.isEmpty()) return false;
-    auto settings = companionSettings();
-    if (!settings) return false;
-    settings->setValue("encrypted_credentials", cipher.toBase64());
-    settings->sync();
-    return settings->status() == QSettings::NoError;
+    const QJsonObject credentials{{"device_id", data.value("device_id")}, {"access_token", data.value("access_token")},
+                                  {"refresh_token", data.value("refresh_token")}};
+    QMetaObject::invokeMethod(background_, [this, credentials, done = std::move(done)] {
+        const bool saved = writeProtectedSetting("encrypted_credentials", credentials);
+        QMetaObject::invokeMethod(this, [this, done, saved] {
+            if (!shuttingDown_) done(saved);
+        }, Qt::QueuedConnection);
+    }, Qt::QueuedConnection);
 }
-bool CreatoraCompanion::loadSecrets()
+
+void CreatoraCompanion::persistAutomation()
 {
-    auto settings = companionSettings();
-    if (!settings) return false;
-    const QByteArray encoded = settings->value("encrypted_credentials").toByteArray();
-    if (encoded.isEmpty()) return false;
-    const QByteArray plaintext = unprotect(QByteArray::fromBase64(encoded));
-    const QJsonDocument doc = QJsonDocument::fromJson(plaintext);
-    if (!doc.isObject()) return false;
-    const auto data = doc.object();
-    deviceId_ = data.value("device_id").toString();
-    accessToken_ = data.value("access_token").toString();
-    refreshToken_ = data.value("refresh_token").toString();
-    return !deviceId_.isEmpty() && !refreshToken_.isEmpty();
+    const QJsonObject data{{"deviceId", deviceId_}, {"server", baseUrl_}, {"base", automationBase_},
+                           {"draft", automationDraft_}, {"approvedEndpoint", approvedStatsEndpoint_}};
+    QMetaObject::invokeMethod(background_, [this, data] {
+        if (writeProtectedSetting("encrypted_automation", data)) return;
+        QMetaObject::invokeMethod(this, [this, data] {
+            if (!shuttingDown_ && data.value("deviceId").toString() == deviceId_ && data.value("server").toString() == baseUrl_)
+                warnAutomationSync("Could not save settings on this computer.");
+        }, Qt::QueuedConnection);
+    }, Qt::QueuedConnection);
 }
+
 void CreatoraCompanion::forgetSecrets()
 {
     deviceId_.clear(); accessToken_.clear(); refreshToken_.clear();
-    auto settings = companionSettings();
-    if (!settings) return;
-    settings->remove("encrypted_credentials");
-    settings->sync();
+    refreshing_ = false;
+    automation_ = {};
+    automationBase_ = {};
+    automationDraft_ = {};
+    automationCloud_ = {};
+    automationRelays_ = {};
+    approvedStatsEndpoint_.clear();
+    automationEditable_ = automationSaving_ = automationNeedsResync_ = false;
+    automationResyncRequested_ = false;
+    automationSyncTimeout_.stop();
+    automationResync_->hide();
+    automationSave_->setEnabled(true);
+    showAutomationForm({});
+    resetBitrate();
+    QMetaObject::invokeMethod(background_, [] {
+        if (auto settings = companionSettings()) {
+            settings->remove("encrypted_credentials");
+            settings->remove("encrypted_automation");
+            settings->sync();
+        }
+    }, Qt::QueuedConnection);
 }
 
 void CreatoraCompanion::checkForUpdates()
@@ -1056,39 +1818,20 @@ void CreatoraCompanion::checkForUpdates()
     request.setRawHeader("Accept", "application/vnd.github+json");
     request.setRawHeader("User-Agent", "Creatora-OBS-Companion/" CREATORA_PLUGIN_VERSION);
     request.setRawHeader("X-GitHub-Api-Version", "2022-11-28");
-    auto *reply = network_.get(request);
-    auto *timeout = new QTimer(reply);
-    timeout->setSingleShot(true);
-    connect(timeout, &QTimer::timeout, reply, [reply] {
-        reply->setProperty("creatora_update_timeout", true);
-        reply->abort();
-    });
-    timeout->start(10000);
     updateInfo_->setText(QString("Version %1 — checking %2 releases…")
                              .arg(QStringLiteral(CREATORA_PLUGIN_VERSION),
                                   testChannel ? "test and stable" : "stable"));
-    connect(reply, &QNetworkReply::finished, this, [this, reply, timeout, repository, testChannel] {
-        timeout->stop();
-        // /releases returns an array and may exceed the old 32 KiB limit.
-        constexpr qint64 kMaxReleaseResponse = 1024 * 1024;
-        const QByteArray data = reply->read(kMaxReleaseResponse + 1);
-        const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        const bool timedOut = reply->property("creatora_update_timeout").toBool();
-        const bool tlsAvailable = QSslSocket::supportsSsl();
-        const auto networkError = reply->error();
-        if (networkError != QNetworkReply::NoError || httpStatus != 200 || data.size() > kMaxReleaseResponse) {
-            const QString details = reply->errorString().left(160);
-            const QString backends = QSslSocket::availableBackends().join(", ");
-            blog(LOG_WARNING,
-                 "[Creatora] Update check failed: Qt network error=%d, HTTP=%d, timeout=%d, TLS=%d, backends=%s, reason=%s",
-                 int(networkError), httpStatus, int(timedOut), int(tlsAvailable),
-                 backends.toUtf8().constData(), details.toUtf8().constData());
+    socket_.request(request, {}, 10000, 1024 * 1024, [this, repository, testChannel](const CompanionResponse &reply) {
+        const int httpStatus = reply.status;
+        const auto networkError = reply.networkError;
+        if (networkError != QNetworkReply::NoError || httpStatus != 200 || reply.tooLarge) {
+            const QString details = reply.error.left(160);
+            blog(LOG_WARNING, "[Creatora] Update check failed: Qt network error=%d, HTTP=%d, timeout=%d, reason=%s",
+                 int(networkError), httpStatus, int(reply.timedOut), details.toUtf8().constData());
             QString reason;
-            if (timedOut) {
+            if (reply.timedOut) {
                 reason = "timed out";
-            } else if (!tlsAvailable) {
-                reason = "TLS backend unavailable";
-            } else if (data.size() > kMaxReleaseResponse) {
+            } else if (reply.tooLarge) {
                 reason = "response too large";
             } else if (httpStatus != 200 && networkError == QNetworkReply::NoError) {
                 reason = QString("HTTP %1").arg(httpStatus);
@@ -1097,18 +1840,14 @@ void CreatoraCompanion::checkForUpdates()
             }
             updateInfo_->setText(QString("Version %1 — update check failed (%2)")
                                      .arg(QStringLiteral(CREATORA_PLUGIN_VERSION), reason.toHtmlEscaped()));
-            reply->deleteLater();
             return;
         }
 
-        QJsonParseError parseError;
-        const QJsonDocument document = QJsonDocument::fromJson(data, &parseError);
-        if (parseError.error != QJsonParseError::NoError ||
-            (testChannel ? !document.isArray() : !document.isObject())) {
+        const auto &document = reply.json;
+        if (testChannel ? !document.isArray() : !document.isObject()) {
             blog(LOG_WARNING, "[Creatora] Invalid GitHub release JSON response");
             updateInfo_->setText(QString("Version %1 — invalid GitHub release response")
                                      .arg(QStringLiteral(CREATORA_PLUGIN_VERSION)));
-            reply->deleteLater();
             return;
         }
 
@@ -1164,6 +1903,5 @@ void CreatoraCompanion::checkForUpdates()
                                               testChannel ? "test" : "stable"));
             }
         }
-        reply->deleteLater();
     });
 }

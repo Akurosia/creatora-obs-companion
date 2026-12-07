@@ -77,6 +77,8 @@ add_library(creatora-obs-companion MODULE
   src/plugin.cpp
   src/companion.cpp
   src/companion.hpp
+  src/companion-io.cpp
+  src/companion-io.hpp
 )
 target_compile_definitions(creatora-obs-companion PRIVATE
   CREATORA_PLUGIN_VERSION="${PROJECT_VERSION}"

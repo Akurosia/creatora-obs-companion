@@ -40,9 +40,17 @@ The project will report missing development packages explicitly, and checks OBS 
 
 ## Installation and operation
 
-Once built, install `creatora-obs-companion.dll` in OBS's Windows x64 plugin directory using an OBS-compatible plugin layout. Launch OBS Studio 33, open **Docks → Creatora Companion**, set the HTTPS server, pair it through the Creatora account dashboard, then click **Connect**.
+Once built, install `creatora-obs-companion.dll` in OBS's Windows x64 plugin directory using an OBS-compatible plugin layout. Launch OBS Studio 33, open **Docks → Creatora Companion**, and use **Settings → Connection** to set the HTTPS server. Pair through the Creatora account dashboard, then click **Connect**. The settings window also has separate **Allowed files** and **Stream automation** tabs.
 
 By default the plugin connects **manually**. Enabling *Connect automatically when OBS starts* requires accepting a security warning. It uses outbound HTTPS/WSS only, Windows DPAPI for local credentials, short-lived tokens and a strict action allowlist. Disconnect immediately disables remote control; revoke the device in Creatora to invalidate server-side credentials.
+
+Configure scene switching in **Settings → Stream automation** or in the Twitch dashboard under **Integrationen → NOALBS**. Add or remove levels and assign a scene to each bitrate threshold. During a stream, the companion switches to the highest threshold the selected source reaches for the configured number of readings. Below the lowest threshold, the companion keeps the current scene. Add a 0 kbps level if you want an offline scene.
+
+Choose OBS output to monitor the outgoing stream, or choose Creatora MediaMTX, external MediaMTX, BELABOX Cloud, or a JSON endpoint to monitor an ingest source. The Creatora relay list comes from the paired account. Use the complete path statistics URL for external MediaMTX, the personal statistics URL for BELABOX Cloud, or a JSON endpoint with a numeric `bitrate` field in kbps. Approve an external URL in OBS before the companion polls it.
+
+Save changes in either editor. The companion saves local drafts and syncs them with Creatora. If sync fails, the **Stream automation** tab shows a warning and a **Resync** button. If both copies changed, **Resync** lets you choose which settings to keep. OBS continues using the last applied settings until the new settings sync.
+
+The same dashboard has separate opt-ins to stop streaming after a confirmed outgoing Twitch raid and to close OBS normally after its streaming output stops. Grant **Stream beenden und OBS schließen** to the selected device to use either option. OBS stays open while recording, the replay buffer, or the virtual camera is active.
 
 ## Status
 
