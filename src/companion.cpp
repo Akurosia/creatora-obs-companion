@@ -1339,6 +1339,7 @@ void CreatoraCompanion::pollPairing()
                 pairButton_->setEnabled(true);
                 if (!saved) { setStatus("Secure credential storage unavailable. Pairing refused."); return; }
                 deviceId_ = device; accessToken_ = token; refreshToken_ = refresh;
+                refreshRequestId_.clear();
                 if (!automationDraft_.isEmpty()) persistAutomation();
                 setStatus("Paired (disconnected)");
             });
@@ -1358,15 +1359,38 @@ void CreatoraCompanion::refreshCredentials(bool andConnect)
 {
     if (refreshing_ || refreshToken_.isEmpty()) return;
     refreshing_ = true;
-    request("/api/obs-companion/v1/device/refresh", {{"device_id", deviceId_}, {"refresh_token", refreshToken_}},
+    if (!refreshRequestId_.isEmpty()) {
+        requestCredentialRefresh(andConnect);
+        return;
+    }
+    const auto requestId = randomString();
+    // Save the request ID before sending so a retry after an OBS restart uses the same ID.
+    persistSecrets({{"device_id", deviceId_}, {"access_token", accessToken_}, {"refresh_token", refreshToken_},
+                    {"refresh_request_id", requestId}},
+        [this, andConnect, device = deviceId_, token = refreshToken_, requestId](bool saved) {
+            if (device != deviceId_ || token != refreshToken_) return;
+            if (!saved) {
+                refreshing_ = false;
+                setStatus("Could not save refresh request securely");
+                if (desiredConnected_) retryTimer_.start(10000);
+                return;
+            }
+            refreshRequestId_ = requestId;
+            requestCredentialRefresh(andConnect);
+        });
+}
+
+void CreatoraCompanion::requestCredentialRefresh(bool andConnect)
+{
+    request("/api/obs-companion/v1/device/refresh", {{"device_id", deviceId_}, {"refresh_token", refreshToken_},
+                {"request_id", refreshRequestId_}},
         [this, andConnect, device = deviceId_, token = refreshToken_](int status, QJsonObject data) {
             refreshing_ = false;
             if (device != deviceId_ || token != refreshToken_) return;
             if (status == 401 || status == 403) {
                 desiredConnected_ = false;
                 socket_.close();
-                forgetSecrets();
-                setStatus("Device revoked or credentials expired; pair again");
+                setStatus("Server rejected this pairing. Check your account or pair again.");
                 return;
             }
             if (status != 200) {
@@ -1384,12 +1408,12 @@ void CreatoraCompanion::refreshCredentials(bool andConnect)
                     if (device != deviceId_ || token != refreshToken_) return;
                     refreshing_ = false;
                     if (!saved) {
-                        desiredConnected_ = false;
-                        socket_.close();
                         setStatus("Could not store rotated credentials securely");
+                        if (desiredConnected_) retryTimer_.start(10000);
                         return;
                     }
                     accessToken_ = access; refreshToken_ = refresh;
+                    refreshRequestId_.clear();
                     if (desiredConnected_ && (andConnect || socket_.state() == QAbstractSocket::UnconnectedState)) {
                         retryTimer_.stop();
                         openSocket();
@@ -1753,6 +1777,7 @@ void CreatoraCompanion::loadSettings()
             deviceId_ = credentials.value("device_id").toString();
             accessToken_ = credentials.value("access_token").toString();
             refreshToken_ = credentials.value("refresh_token").toString();
+            refreshRequestId_ = credentials.value("refresh_request_id").toString();
             if (automation.value("deviceId").toString() == deviceId_ && automation.value("server").toString() == baseUrl_) {
                 automationBase_ = automation.value("base").toObject();
                 automationDraft_ = automation.value("draft").toObject();
@@ -1791,7 +1816,8 @@ void CreatoraCompanion::saveSettings()
 void CreatoraCompanion::persistSecrets(const QJsonObject &data, std::function<void(bool)> done)
 {
     const QJsonObject credentials{{"device_id", data.value("device_id")}, {"access_token", data.value("access_token")},
-                                  {"refresh_token", data.value("refresh_token")}};
+                                  {"refresh_token", data.value("refresh_token")},
+                                  {"refresh_request_id", data.value("refresh_request_id").toString()}};
     QMetaObject::invokeMethod(background_, [this, credentials, done = std::move(done)] {
         const bool saved = writeProtectedSetting("encrypted_credentials", credentials);
         QMetaObject::invokeMethod(this, [this, done, saved] {
@@ -1816,6 +1842,7 @@ void CreatoraCompanion::persistAutomation()
 void CreatoraCompanion::forgetSecrets()
 {
     deviceId_.clear(); accessToken_.clear(); refreshToken_.clear();
+    refreshRequestId_.clear();
     applications_->revokeRemoteAccess();
     refreshing_ = false;
     automation_ = {};

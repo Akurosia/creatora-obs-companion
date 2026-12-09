@@ -34,7 +34,7 @@ public:
     void shutdown();
 private:
     QString baseUrl_ = "https://creatora.org";
-    QString deviceId_, accessToken_, refreshToken_, pairingId_, verifier_;
+    QString deviceId_, accessToken_, refreshToken_, refreshRequestId_, pairingId_, verifier_;
     QLabel *status_ = nullptr, *pairingCode_ = nullptr, *updateInfo_ = nullptr;
     QLineEdit *urlInput_ = nullptr;
     QListWidget *allowedFilesList_ = nullptr;
@@ -115,6 +115,7 @@ private:
     void connectNow();
     void openSocket();
     void refreshCredentials(bool andConnect);
+    void requestCredentialRefresh(bool andConnect);
     void processCommand(const QJsonObject &command);
     void captureScreenshot(const QString &id, qint64 expiry, const QJsonObject &args);
     void takeScreenshot(const QString &id, qint64 expiry, const QJsonObject &args, std::shared_ptr<obs_source_t> showing);
