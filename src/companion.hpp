@@ -85,6 +85,8 @@ private:
     QElapsedTimer bitrateClock_;
     quint64 lastOutputBytes_ = 0;
     qint64 streamStartedAtMs_ = 0;
+    bool streamStartReports_ = false;
+    void reportStreamStart();
     BitrateSwitcher bitrateSwitcher_;
     QLabel *automationStatus_ = nullptr;
     int retryAttempt_ = 0;

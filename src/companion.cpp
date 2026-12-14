@@ -590,6 +590,8 @@ CreatoraCompanion::CreatoraCompanion(QWidget *parent) : QWidget(parent)
         if (!desiredConnected_ || shuttingDown_) return;
         if (payload.value("type").toString() == "hello.accepted") {
             helloAccepted_ = true;
+            streamStartReports_ = payload.value("stream_start_reports").toBool();
+            if (obs_frontend_streaming_active()) reportStreamStart();
             grantedPermissions_ = payload.value("permissions").toArray();
             applications_->setRemoteConnected(grantedPermissions_.contains(QJsonValue(QStringLiteral("application.manage"))));
             setStatus("Connected");
@@ -1209,6 +1211,7 @@ void CreatoraCompanion::frontendEvent(enum obs_frontend_event event, void *data)
     }
     if (event == OBS_FRONTEND_EVENT_STREAMING_STARTED) {
         self->streamStartedAtMs_ = QDateTime::currentMSecsSinceEpoch();
+        QMetaObject::invokeMethod(self, [self] { self->reportStreamStart(); }, Qt::QueuedConnection);
         return;
     }
     if (event != OBS_FRONTEND_EVENT_STREAMING_STOPPED) return;
@@ -1220,6 +1223,11 @@ void CreatoraCompanion::frontendEvent(enum obs_frontend_event event, void *data)
             obs_frontend_replay_buffer_active() || obs_frontend_virtualcam_active()) return;
         if (auto *window = static_cast<QWidget *>(obs_frontend_get_main_window())) window->close();
     });
+}
+void CreatoraCompanion::reportStreamStart()
+{
+    if (!helloAccepted_ || !streamStartReports_ || shuttingDown_) return;
+    socket_.sendTextMessage(QStringLiteral("{\"type\":\"stream.started\"}"));
 }
 bool CreatoraCompanion::isSecureEndpoint() const
 {

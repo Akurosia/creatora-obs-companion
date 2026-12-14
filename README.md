@@ -50,6 +50,8 @@ Choose OBS output to monitor the outgoing stream, or choose Creatora MediaMTX, e
 
 Save changes in either editor. The companion saves local drafts and syncs them with Creatora. If sync fails, the **Stream automation** tab shows a warning and a **Resync** button. If both copies changed, **Resync** lets you choose which settings to keep. OBS continues using the last applied settings until the new settings sync.
 
+When OBS starts streaming, a paired Companion can ask Creatora to verify whether Twitch is live. The activity log identifies starts detected through Companion, Twitch EventSub, or periodic Twitch status checks.
+
 The same dashboard has separate opt-ins to stop streaming after a confirmed outgoing Twitch raid and to close OBS normally after its streaming output stops. Grant **Stream beenden und OBS schließen** to the selected device to use either option. OBS stays open while recording, the replay buffer, or the virtual camera is active.
 
 ### Application launcher
