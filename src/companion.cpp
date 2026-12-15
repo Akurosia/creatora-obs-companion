@@ -2058,9 +2058,10 @@ struct ProgramAudioSources {
     }
 };
 
-QJsonArray controlSceneItems(obs_scene_t *scene, const QJsonArray &groups, int &remaining)
+QJsonArray controlSceneItems(obs_scene_t *scene, const QJsonArray &groups, int &remaining, const matrix4 &parentTransform)
 {
-    struct Branch { QJsonArray items; const QJsonArray &groups; int &remaining; } branch{{}, groups, remaining};
+    struct Branch { QJsonArray items; const QJsonArray &groups; int &remaining; const matrix4 &transform; };
+    Branch branch{{}, groups, remaining, parentTransform};
     obs_scene_enum_items(scene, [](obs_scene_t *, obs_sceneitem_t *item, void *data) {
         auto &branch = *static_cast<Branch *>(data);
         if (branch.remaining <= 0) return false;
@@ -2073,8 +2074,10 @@ QJsonArray controlSceneItems(obs_scene_t *scene, const QJsonArray &groups, int &
             {"locked", obs_sceneitem_locked(item)}, {"id", QString::number(obs_sceneitem_get_id(item))},
             {"x", std::clamp(double(position.x), -100000.0, 100000.0)},
             {"y", std::clamp(double(position.y), -100000.0, 100000.0)}};
+        const bool group = obs_sceneitem_is_group(item);
+        if (group) entry["isGroup"] = true;
         if (!branch.groups.isEmpty()) entry["groups"] = branch.groups;
-        else {
+        if (!group) {
             obs_sceneitem_crop crop{};
             obs_sceneitem_get_crop(item, &crop);
             const bool cropped = crop.left > 0 || crop.top > 0 || crop.right > 0 || crop.bottom > 0;
@@ -2088,6 +2091,7 @@ QJsonArray controlSceneItems(obs_scene_t *scene, const QJsonArray &groups, int &
                 height = qMax<qint64>(0, qint64(obs_source_get_height(source)) - crop.top - crop.bottom);
                 obs_sceneitem_get_draw_transform(item, &transform);
             }
+            matrix4_mul(&transform, &transform, &branch.transform);
             const double box[] = {transform.t.x, transform.t.y, transform.x.x * width,
                 transform.x.y * width, transform.y.x * height, transform.y.y * height};
             QJsonArray outline;
@@ -2096,12 +2100,23 @@ QJsonArray controlSceneItems(obs_scene_t *scene, const QJsonArray &groups, int &
                 outline.append(std::round(value * 100.0) / 100.0);
             }
             if (outline.size() == 6) entry["box"] = outline;
+            if (!branch.groups.isEmpty()) {
+                const auto &parent = branch.transform;
+                entry["moveBasis"] = QJsonArray{parent.x.x, parent.x.y, parent.y.x, parent.y.y};
+            }
         }
         --branch.remaining;
-        if (obs_sceneitem_is_group(item) && branch.groups.size() < 20 && branch.remaining > 0) {
+        if (group && branch.groups.size() < 20 && branch.remaining > 0) {
             auto path = branch.groups;
             path.append(entry.value("id"));
-            const auto children = controlSceneItems(obs_sceneitem_group_get_scene(item), path, branch.remaining);
+            matrix4 transform;
+            obs_sceneitem_get_draw_transform(item, &transform);
+            obs_sceneitem_crop crop{};
+            obs_sceneitem_get_crop(item, &crop);
+            transform.t.x -= crop.left * transform.x.x + crop.top * transform.y.x;
+            transform.t.y -= crop.left * transform.x.y + crop.top * transform.y.y;
+            matrix4_mul(&transform, &transform, &branch.transform);
+            const auto children = controlSceneItems(obs_sceneitem_group_get_scene(item), path, branch.remaining, transform);
             for (qsizetype i = children.size(); i-- > 0;) branch.items.prepend(children[i]);
         }
         branch.items.prepend(entry);
@@ -2123,7 +2138,9 @@ void CreatoraCompanion::sendControlSnapshot()
         if (auto *scene = obs_scene_from_source(program.get())) {
             programAudio.collect(scene);
             int remaining = controlSnapshotParts_ ? 120 : 60;
-            sources = controlSceneItems(scene, {}, remaining);
+            matrix4 transform;
+            matrix4_identity(&transform);
+            sources = controlSceneItems(scene, {}, remaining, transform);
         }
     }
     ProgramAudioSources previewAudio;
