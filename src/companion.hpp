@@ -51,6 +51,11 @@ private:
 #endif
     QTimer pairingPoll_, retryTimer_, tokenRefresh_, fileSyncTimer_;
     QTimer statusMetricsTimer_;
+    QTimer controlSnapshotTimer_;
+    bool controlSnapshotParts_ = false;
+    struct ControlAudioMeter;
+    QHash<QString, std::shared_ptr<ControlAudioMeter>> controlAudioMeters_;
+    void sendControlSnapshot();
     QStringList statusMetrics_;
     QHash<QString, QCheckBox *> statusMetricOptions_;
     QPointer<QLabel> statusMetricsLabel_;

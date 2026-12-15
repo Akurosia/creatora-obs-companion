@@ -4,6 +4,10 @@
 
 Native source plugin. The server API is specified separately in `docs/CODEX_SERVER_IMPLEMENTATION.md`; it must be implemented before pairing works.
 
+## Twitch dashboard OBS control
+
+Open **Integrationen → OBS-Steuerung** in the Twitch dashboard. Enable source screenshots for the program preview, source movement for dragging unlocked sources, audio mute control for level meters and mute buttons, and output control for stream, recording, and virtual camera buttons. Configure these permissions on the paired device under **Mein Konto → OBS Companion**. Update the dashboard API and Companion together. Preview capture uses OBS's bundled WebSocket plugin in-process through Companion and needs no separate WebSocket connection.
+
 ## Status bar statistics
 
 Open **Creatora Companion → Settings → Status bar** to choose which metrics appear at the bottom right of the OBS window. OBS RAM usage and missed render frames are enabled by default. You can also show skipped encoding frames, network-dropped stream frames, and average render time. Selections are saved locally. Frame counts use OBS counters and are independent of resets in the Statistics dock.

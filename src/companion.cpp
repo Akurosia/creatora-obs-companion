@@ -3,6 +3,10 @@
 #include <obs.h>
 #include <obs-frontend-api.h>
 #include <util/platform.h>
+#include <util/config-file.h>
+#include <graphics/vec2.h>
+#include <graphics/matrix4.h>
+#include <obs-audio-controls.h>
 #include <QCheckBox>
 #include <QClipboard>
 #include <QGuiApplication>
@@ -58,6 +62,7 @@
 #include <wincrypt.h>
 #endif
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <functional>
 #include <memory>
@@ -66,6 +71,25 @@
 char *creatoraModuleConfigPath(const char *file);
 
 namespace {
+obs_sceneitem_t *findControlItem(obs_scene_t *scene, const QJsonObject &args)
+{
+    const auto groups = args.value("groups").toArray();
+    if (groups.size() > 20) return nullptr;
+    for (const auto &group : groups) {
+        bool valid = false;
+        const auto id = group.toString().toLongLong(&valid);
+        auto *item = scene && valid && id > 0 ? obs_scene_find_sceneitem_by_id(scene, id) : nullptr;
+        if (!item || !obs_sceneitem_is_group(item)) return nullptr;
+        scene = obs_sceneitem_group_get_scene(item);
+    }
+    if (!scene) return nullptr;
+    if (!args.contains("itemId"))
+        return groups.isEmpty() ? obs_scene_find_source(scene, args.value("source").toString().toUtf8().constData()) : nullptr;
+    bool valid = false;
+    const auto id = args.value("itemId").toString().toLongLong(&valid);
+    return valid && id > 0 ? obs_scene_find_sceneitem_by_id(scene, id) : nullptr;
+}
+
 const struct {
     const char *id;
     const char *label;
@@ -614,12 +638,15 @@ CreatoraCompanion::CreatoraCompanion(QWidget *parent) : QWidget(parent)
         QJsonObject hello{{"type", "hello"}, {"protocol", 1}, {"device_id", deviceId_},
                           {"stream_automation", true}, {"stream_automation_editor", true},
                           {"application_launcher", true},
-                          {"capabilities", QJsonArray{"scene.switch", "sceneitem.visibility", "input.mute", "source.screenshot", "file.read"}},
+                          {"capabilities", QJsonArray{"scene.switch", "sceneitem.visibility", "input.mute", "source.screenshot",
+                                                     "file.read", "sceneitem.move", "output.control"}},
                           {"inventory", inventory}};
         socket_.sendTextMessage(QString::fromUtf8(QJsonDocument(hello).toJson(QJsonDocument::Compact)));
     });
     connect(&socket_, &CompanionIo::disconnected, this, [this] {
         helloAccepted_ = false;
+        controlSnapshotTimer_.stop();
+        controlAudioMeters_.clear();
         applications_->setRemoteConnected(false);
         ++fileSession_;
         grantedPermissions_ = {};
@@ -654,6 +681,12 @@ CreatoraCompanion::CreatoraCompanion(QWidget *parent) : QWidget(parent)
             lastFileHashes_.clear();
             sendAllowedFileValues();
             sendApplicationSnapshot();
+            controlSnapshotTimer_.stop();
+            controlSnapshotParts_ = payload.value("control_snapshot_parts").toBool();
+            if (payload.value("control_snapshots").toBool()) {
+                sendControlSnapshot();
+                controlSnapshotTimer_.start(1200);
+            }
         } else if (payload.value("type").toString() == "stream.automation" && helloAccepted_) {
             receiveAutomation(payload);
         } else if (payload.value("type").toString() == "stream.relays" && helloAccepted_) {
@@ -672,6 +705,7 @@ CreatoraCompanion::CreatoraCompanion(QWidget *parent) : QWidget(parent)
         else if (payload.value("type").toString() == "ping")
             socket_.sendTextMessage(QStringLiteral("{\"type\":\"pong\"}"));
     });
+    connect(&controlSnapshotTimer_, &QTimer::timeout, this, &CreatoraCompanion::sendControlSnapshot);
     QTimer::singleShot(5000, this, &CreatoraCompanion::checkForUpdates);
     loadSettings();
 }
@@ -683,6 +717,8 @@ void CreatoraCompanion::shutdown()
     if (shuttingDown_) return;
     shuttingDown_ = true;
     statusMetricsTimer_.stop();
+    controlSnapshotTimer_.stop();
+    controlAudioMeters_.clear();
     delete statusMetricsLabel_.data();
     obs_frontend_remove_event_callback(&CreatoraCompanion::frontendEvent, this);
     bitrateTimer_.stop();
@@ -1547,11 +1583,84 @@ void CreatoraCompanion::processCommand(const QJsonObject &message)
         captureScreenshot(id, expiry, args);
         return;
     }
+    if (action == "control.preview") {
+        const auto scene = args.value("scene").toString();
+        if (!grantedPermissions_.contains(QJsonValue(QStringLiteral("source.screenshot"))) ||
+            scene.isEmpty() || scene.size() > 256 || expiry <= now) {
+            sendResult(id, false, "preview_not_allowed");
+            return;
+        }
+        std::unique_ptr<obs_source_t, decltype(&obs_source_release)> source(
+            obs_get_source_by_name(scene.toUtf8().constData()), obs_source_release);
+        if (!source || !obs_scene_from_source(source.get())) {
+            sendResult(id, false, "scene_not_found");
+            return;
+        }
+        QString error;
+        const auto image = obsScreenshot({{"source_name", scene}, {"image_format", "jpeg"},
+            {"image_width", 640}, {"image_compression_quality", 55}}, error).value("imageData").toString();
+        const QString prefix = "data:image/jpeg;base64,";
+        const auto bytes = image.startsWith(prefix) ? image.mid(prefix.size()) : QString{};
+        if (bytes.isEmpty() || bytes.size() > 144000) {
+            sendResult(id, false, "preview_unavailable");
+            return;
+        }
+        for (qsizetype offset = 0; offset < bytes.size(); offset += 6000) {
+            const QJsonObject fragment{{"type", "control.preview"}, {"id", id}, {"index", int(offset / 6000)},
+                {"last", offset + 6000 >= bytes.size()}, {"data", bytes.mid(offset, 6000)}};
+            socket_.sendTextMessage(QString::fromUtf8(QJsonDocument(fragment).toJson(QJsonDocument::Compact)));
+        }
+        sendResult(id, true, "ok");
+        return;
+    }
     bool ok = false;
     QString reason = "unsupported_action";
     if (action == "scene.switch") {
         reason = switchScene(args.value("scene").toString());
         ok = reason == "ok";
+    } else if (action == "output.control") {
+        const auto output = args.value("output").toString();
+        const bool active = args.value("active").toBool();
+        if (!grantedPermissions_.contains(QJsonValue(QStringLiteral("output.control"))))
+            reason = "permission_denied";
+        else if (!args.value("active").isBool()) reason = "invalid_arguments";
+        else if (output == "stream") {
+            if (active != obs_frontend_streaming_active())
+                active ? obs_frontend_streaming_start() : obs_frontend_streaming_stop();
+            ok = true;
+        } else if (output == "recording") {
+            if (active != obs_frontend_recording_active())
+                active ? obs_frontend_recording_start() : obs_frontend_recording_stop();
+            ok = true;
+        } else if (output == "virtualCamera") {
+            if (active != obs_frontend_virtualcam_active())
+                active ? obs_frontend_start_virtualcam() : obs_frontend_stop_virtualcam();
+            ok = true;
+        }
+        if (ok) reason = "requested";
+    } else if (action == "sceneitem.move") {
+        const auto scene = args.value("scene").toString();
+        bool validId = false;
+        const auto itemId = args.value("itemId").toString().toLongLong(&validId);
+        const auto x = args.value("x").toDouble(qQNaN()), y = args.value("y").toDouble(qQNaN());
+        if (!grantedPermissions_.contains(QJsonValue(QStringLiteral("sceneitem.move"))))
+            reason = "permission_denied";
+        else if (validId && itemId > 0 && !scene.isEmpty() && scene.size() <= 256 &&
+                 std::abs(x) <= 100000 && std::abs(y) <= 100000) {
+            std::unique_ptr<obs_source_t, decltype(&obs_source_release)> source(
+                obs_frontend_get_current_scene(), obs_source_release);
+            auto *target = source && QString::fromUtf8(obs_source_get_name(source.get())) == scene
+                ? obs_scene_from_source(source.get()) : nullptr;
+            auto *item = findControlItem(target, args);
+            if (!item || obs_sceneitem_locked(item)) reason = "scene_item_unavailable";
+            else {
+                vec2 position;
+                vec2_set(&position, float(x), float(y));
+                obs_sceneitem_set_pos(item, &position);
+                ok = true;
+                reason = "ok";
+            }
+        } else reason = "invalid_arguments";
     } else if (action == "stream.stop") {
         const auto raidOccurredAt = args.value("raidOccurredAtMs").toDouble();
         if (!grantedPermissions_.contains(QJsonValue(QStringLiteral("stream.control"))))
@@ -1576,13 +1685,15 @@ void CreatoraCompanion::processCommand(const QJsonObject &message)
     } else if (action == "sceneitem.visibility") {
         const QString sceneName = args.value("scene").toString();
         const QString sourceName = args.value("source").toString();
-        if (sceneName.size() <= 256 && sourceName.size() <= 256 && !sceneName.isEmpty() && !sourceName.isEmpty() && args.value("visible").isBool()) {
-            const auto s = sceneName.toUtf8(), i = sourceName.toUtf8();
+        if (!grantedPermissions_.contains(QJsonValue(QStringLiteral("sceneitem.visibility"))))
+            reason = "permission_denied";
+        else if (sceneName.size() <= 256 && sourceName.size() <= 256 && !sceneName.isEmpty() && !sourceName.isEmpty() && args.value("visible").isBool()) {
+            const auto s = sceneName.toUtf8();
             obs_source_t *source = obs_get_source_by_name(s.constData());
             if (source) {
                 obs_scene_t *scene = obs_scene_from_source(source);
                 if (scene) {
-                    obs_sceneitem_t *item = obs_scene_find_source(scene, i.constData());
+                    obs_sceneitem_t *item = findControlItem(scene, args);
                     if (item) { obs_sceneitem_set_visible(item, args.value("visible").toBool()); ok = true; reason = "ok"; }
                     else reason = "scene_item_not_found";
                 } else reason = "not_a_scene";
@@ -1890,6 +2001,215 @@ void CreatoraCompanion::saveSettings()
             settings->setValue("status_metrics", statusMetrics);
         }
     }, Qt::QueuedConnection);
+}
+
+struct CreatoraCompanion::ControlAudioMeter {
+    obs_volmeter_t *meter;
+    obs_weak_source_t *source;
+    std::atomic<float> peak{-96.0f};
+    std::atomic<qint64> updated{0};
+
+    explicit ControlAudioMeter(obs_source_t *input)
+        : meter(obs_volmeter_create(OBS_FADER_LOG)), source(obs_source_get_weak_source(input))
+    {
+        if (meter && obs_volmeter_attach_source(meter, input))
+            obs_volmeter_add_callback(meter, sample, this);
+    }
+
+    ~ControlAudioMeter()
+    {
+        if (meter) {
+            obs_volmeter_remove_callback(meter, sample, this);
+            obs_volmeter_destroy(meter);
+        }
+        obs_weak_source_release(source);
+    }
+
+    static void sample(void *data, const float *, const float *peaks, const float *)
+    {
+        auto *self = static_cast<ControlAudioMeter *>(data);
+        float current = -96.0f;
+        for (int i = 0; i < MAX_AUDIO_CHANNELS; ++i)
+            if (std::isfinite(peaks[i])) current = std::max(current, peaks[i]);
+        self->peak.store(std::min(current, 20.0f));
+        self->updated.store(QDateTime::currentMSecsSinceEpoch());
+    }
+};
+
+namespace {
+struct ProgramAudioSources {
+    QSet<obs_scene_t *> scenes;
+    QSet<QString> names;
+
+    void collect(obs_scene_t *scene)
+    {
+        if (!scene || scenes.contains(scene)) return;
+        scenes.insert(scene);
+        obs_scene_enum_items(scene, [](obs_scene_t *, obs_sceneitem_t *item, void *data) {
+            if (!obs_sceneitem_visible(item)) return true;
+            auto &audio = *static_cast<ProgramAudioSources *>(data);
+            auto *source = obs_sceneitem_get_source(item);
+            if (source && (obs_source_get_output_flags(source) & OBS_SOURCE_AUDIO))
+                audio.names.insert(QString::fromUtf8(obs_source_get_name(source)));
+            if (obs_sceneitem_is_group(item)) audio.collect(obs_sceneitem_group_get_scene(item));
+            else if (source) audio.collect(obs_scene_from_source(source));
+            return true;
+        }, this);
+    }
+};
+
+QJsonArray controlSceneItems(obs_scene_t *scene, const QJsonArray &groups, int &remaining)
+{
+    struct Branch { QJsonArray items; const QJsonArray &groups; int &remaining; } branch{{}, groups, remaining};
+    obs_scene_enum_items(scene, [](obs_scene_t *, obs_sceneitem_t *item, void *data) {
+        auto &branch = *static_cast<Branch *>(data);
+        if (branch.remaining <= 0) return false;
+        auto *source = obs_sceneitem_get_source(item);
+        const auto name = QString::fromUtf8(obs_source_get_name(source));
+        if (name.isEmpty() || name.size() > 256) return true;
+        vec2 position;
+        obs_sceneitem_get_pos(item, &position);
+        QJsonObject entry{{"name", name}, {"visible", obs_sceneitem_visible(item)},
+            {"locked", obs_sceneitem_locked(item)}, {"id", QString::number(obs_sceneitem_get_id(item))},
+            {"x", std::clamp(double(position.x), -100000.0, 100000.0)},
+            {"y", std::clamp(double(position.y), -100000.0, 100000.0)}};
+        if (!branch.groups.isEmpty()) entry["groups"] = branch.groups;
+        else {
+            obs_sceneitem_crop crop{};
+            obs_sceneitem_get_crop(item, &crop);
+            const bool cropped = crop.left > 0 || crop.top > 0 || crop.right > 0 || crop.bottom > 0;
+            if (cropped) entry["crop"] = QJsonObject{{"left", qMax(0, crop.left)}, {"top", qMax(0, crop.top)},
+                {"right", qMax(0, crop.right)}, {"bottom", qMax(0, crop.bottom)}};
+            matrix4 transform;
+            obs_sceneitem_get_box_transform(item, &transform);
+            double width = 1, height = 1;
+            if (cropped && !obs_sceneitem_get_bounds_crop(item)) {
+                width = qMax<qint64>(0, qint64(obs_source_get_width(source)) - crop.left - crop.right);
+                height = qMax<qint64>(0, qint64(obs_source_get_height(source)) - crop.top - crop.bottom);
+                obs_sceneitem_get_draw_transform(item, &transform);
+            }
+            const double box[] = {transform.t.x, transform.t.y, transform.x.x * width,
+                transform.x.y * width, transform.y.x * height, transform.y.y * height};
+            QJsonArray outline;
+            for (double value : box) {
+                if (!std::isfinite(value)) break;
+                outline.append(std::round(value * 100.0) / 100.0);
+            }
+            if (outline.size() == 6) entry["box"] = outline;
+        }
+        --branch.remaining;
+        if (obs_sceneitem_is_group(item) && branch.groups.size() < 20 && branch.remaining > 0) {
+            auto path = branch.groups;
+            path.append(entry.value("id"));
+            const auto children = controlSceneItems(obs_sceneitem_group_get_scene(item), path, branch.remaining);
+            for (qsizetype i = children.size(); i-- > 0;) branch.items.prepend(children[i]);
+        }
+        branch.items.prepend(entry);
+        return branch.remaining > 0;
+    }, &branch);
+    return branch.items;
+}
+
+}
+
+void CreatoraCompanion::sendControlSnapshot()
+{
+    if (!helloAccepted_ || !desiredConnected_ || shuttingDown_) return;
+    std::unique_ptr<obs_source_t, decltype(&obs_source_release)> program(
+        obs_frontend_get_current_scene(), obs_source_release);
+    QJsonArray sources, inputs, scenes;
+    ProgramAudioSources programAudio;
+    if (program) {
+        if (auto *scene = obs_scene_from_source(program.get())) {
+            programAudio.collect(scene);
+            int remaining = controlSnapshotParts_ ? 120 : 60;
+            sources = controlSceneItems(scene, {}, remaining);
+        }
+    }
+    ProgramAudioSources previewAudio;
+    if (obs_frontend_preview_program_mode_active()) {
+        std::unique_ptr<obs_source_t, decltype(&obs_source_release)> preview(
+            obs_frontend_get_current_preview_scene(), obs_source_release);
+        if (preview) previewAudio.collect(obs_scene_from_source(preview.get()));
+    }
+    auto *config = obs_frontend_get_user_config();
+    const bool showHidden = config && config_get_bool(config, "BasicWindow", "MixerShowHidden");
+    const bool showInactive = config && config_get_bool(config, "BasicWindow", "MixerShowInactive");
+    struct MeterSnapshot { QJsonArray &values; QHash<QString, std::shared_ptr<ControlAudioMeter>> &meters;
+        const QSet<QString> &inProgramScene, &inPreview; bool showHidden, showInactive, enabled;
+        QSet<QString> seen; qint64 now; };
+    MeterSnapshot audio{inputs, controlAudioMeters_, programAudio.names, previewAudio.names, showHidden, showInactive,
+        grantedPermissions_.contains(QJsonValue(QStringLiteral("input.mute"))), {}, QDateTime::currentMSecsSinceEpoch()};
+    obs_enum_sources([](void *data, obs_source_t *source) {
+        auto &audio = *static_cast<MeterSnapshot *>(data);
+        const auto name = QString::fromUtf8(obs_source_get_name(source));
+        if (!name.isEmpty() && name.size() <= 256 && (obs_source_get_output_flags(source) & OBS_SOURCE_AUDIO)) {
+            std::unique_ptr<obs_data_t, decltype(&obs_data_release)> settings(
+                obs_source_get_private_settings(source), obs_data_release);
+            const bool hidden = obs_data_get_bool(settings.get(), "mixer_hidden");
+            const bool pinned = obs_data_get_bool(settings.get(), "mixer_pinned");
+            const bool audioActive = obs_source_audio_active(source);
+            const bool inMixer = audioActive && (pinned || (hidden ? audio.showHidden :
+                obs_source_active(source) || audio.showInactive || audio.inPreview.contains(name)));
+            QJsonObject input{{"name", name}, {"muted", obs_source_muted(source)},
+                {"inProgramScene", audio.inProgramScene.contains(name)}, {"inMixer", inMixer}};
+            if (audio.enabled) {
+                audio.seen.insert(name);
+                auto &meter = audio.meters[name];
+                if (!meter || !obs_weak_source_references_source(meter->source, source))
+                    meter = std::make_shared<ControlAudioMeter>(source);
+                input["peak"] = audio.now - meter->updated.load() <= 1500 ? meter->peak.load() : -96.0;
+            }
+            audio.values.append(input);
+        }
+        return audio.values.size() < 60;
+    }, &audio);
+    for (auto it = controlAudioMeters_.begin(); it != controlAudioMeters_.end();)
+        if (!audio.seen.contains(it.key())) it = controlAudioMeters_.erase(it);
+        else ++it;
+    obs_frontend_source_list list{};
+    obs_frontend_get_scenes(&list);
+    for (size_t i = 0; i < list.sources.num && scenes.size() < 100; ++i) {
+        const auto name = QString::fromUtf8(obs_source_get_name(list.sources.array[i]));
+        if (!name.isEmpty() && name.size() <= 256) scenes.append(name);
+    }
+    obs_frontend_source_list_free(&list);
+    const auto name = program ? QString::fromUtf8(obs_source_get_name(program.get())) : QString{};
+    std::unique_ptr<obs_output_t, decltype(&obs_output_release)> output(
+        obs_frontend_get_streaming_output(), obs_output_release);
+    QJsonObject snapshot{{"type", "control.snapshot"},
+        {"program", name.isEmpty() || name.size() > 256 ? QJsonValue(QJsonValue::Null) : QJsonValue(name)},
+        {"streaming", obs_frontend_streaming_active()}, {"recording", obs_frontend_recording_active()},
+        {"virtualCamera", obs_frontend_virtualcam_active()}, {"fps", obs_get_active_fps()},
+        {"dropped", output && obs_output_active(output.get()) ? qMax(0, obs_output_get_frames_dropped(output.get())) : 0}};
+    obs_video_info video{};
+    if (obs_get_video_info(&video) && video.base_width > 0 && video.base_height > 0) {
+        snapshot["width"] = int(video.base_width);
+        snapshot["height"] = int(video.base_height);
+    }
+    for (;;) {
+        snapshot["scenes"] = scenes;
+        snapshot["sources"] = sources;
+        snapshot["inputs"] = inputs;
+        const auto bytes = QJsonDocument(snapshot).toJson(QJsonDocument::Compact);
+        if (bytes.size() <= 7500) {
+            socket_.sendTextMessage(QString::fromUtf8(bytes));
+            return;
+        }
+        constexpr qsizetype partSize = 4500;
+        if (controlSnapshotParts_ && bytes.size() <= 32 * partSize) {
+            for (qsizetype offset = 0; offset < bytes.size(); offset += partSize) {
+                const QJsonObject part{{"type", "control.snapshot.part"}, {"index", int(offset / partSize)},
+                    {"last", offset + partSize >= bytes.size()},
+                    {"data", QString::fromLatin1(bytes.mid(offset, partSize).toBase64())}};
+                socket_.sendTextMessage(QString::fromUtf8(QJsonDocument(part).toJson(QJsonDocument::Compact)));
+            }
+            return;
+        }
+        if (scenes.size() >= sources.size() && scenes.size() >= inputs.size()) scenes.removeLast();
+        else if (sources.size() >= inputs.size()) sources.removeLast();
+        else inputs.removeLast();
+    }
 }
 
 void CreatoraCompanion::updateStatusMetrics()
