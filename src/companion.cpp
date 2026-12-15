@@ -2,6 +2,7 @@
 #include "companion-applications.hpp"
 #include <obs.h>
 #include <obs-frontend-api.h>
+#include <util/platform.h>
 #include <QCheckBox>
 #include <QClipboard>
 #include <QGuiApplication>
@@ -29,6 +30,7 @@
 #include <QMap>
 #include <QMenu>
 #include <QMessageBox>
+#include <QMainWindow>
 #include <QNetworkReply>
 #include <QUrlQuery>
 #include <QVersionNumber>
@@ -40,6 +42,7 @@
 #include <QScopeGuard>
 #include <QSignalBlocker>
 #include <QSpinBox>
+#include <QStatusBar>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QTableWidget>
@@ -63,6 +66,22 @@
 char *creatoraModuleConfigPath(const char *file);
 
 namespace {
+const struct {
+    const char *id;
+    const char *label;
+} statusMetricsOptions[] = {
+    {"ram", "OBS RAM usage"},
+    {"render", "Frames missed due to rendering lag"},
+    {"encoding", "Frames skipped due to encoding lag"},
+    {"network", "Stream frames dropped due to network"},
+    {"renderTime", "Average frame render time"}
+};
+
+QString frameMetric(const QString &label, qint64 count, qint64 total)
+{
+    const double percent = total > 0 ? 100.0 * count / total : 0.0;
+    return QString("%1 %2 (%3%)").arg(label).arg(count).arg(percent, 0, 'f', 1);
+}
 constexpr bool bitrateSwitchesAfterStableSamples()
 {
     BitrateSwitcher state;
@@ -318,6 +337,23 @@ bool writeProtectedSetting(const QString &key, const QJsonObject &data)
 }
 }
 
+bool saveMultistreamSettings(const QJsonObject &data)
+{
+    return writeProtectedSetting("encrypted_multistream", data);
+}
+
+bool loadMultistreamSettings(QJsonObject &data)
+{
+    auto settings = companionSettings();
+    if (!settings || settings->status() != QSettings::NoError) return false;
+    if (!settings->contains("encrypted_multistream")) return true;
+    const auto encrypted = settings->value("encrypted_multistream").toByteArray();
+    const auto document = QJsonDocument::fromJson(unprotect(QByteArray::fromBase64(encrypted)));
+    if (!document.isObject()) return false;
+    data = document.object();
+    return true;
+}
+
 QString CreatoraCompanion::randomString()
 {
     quint32 words[8]{};
@@ -417,6 +453,26 @@ CreatoraCompanion::CreatoraCompanion(QWidget *parent) : QWidget(parent)
     const int automationTab = tabs->addTab(buildAutomationTab(tabs), "Stream automation");
     applications_ = new CompanionApplications(tabs);
     tabs->addTab(applications_, "Applications");
+    auto *statusMetrics = new QWidget(tabs);
+    auto *metricsLayout = new QVBoxLayout(statusMetrics);
+    for (const auto &option : statusMetricsOptions) {
+        auto *checkbox = new QCheckBox(QString::fromUtf8(option.label), statusMetrics);
+        statusMetricOptions_.insert(QString::fromLatin1(option.id), checkbox);
+        metricsLayout->addWidget(checkbox);
+        connect(checkbox, &QCheckBox::toggled, this, [this] {
+            statusMetrics_.clear();
+            for (const auto &metric : statusMetricsOptions) {
+                const auto id = QString::fromLatin1(metric.id);
+                if (statusMetricOptions_.value(id)->isChecked()) statusMetrics_.append(id);
+            }
+            updateStatusMetrics();
+            saveSettings();
+        });
+    }
+    metricsLayout->addStretch();
+    tabs->addTab(statusMetrics, "Status bar");
+    statusMetricsTimer_.setInterval(1000);
+    connect(&statusMetricsTimer_, &QTimer::timeout, this, &CreatoraCompanion::updateStatusMetrics);
     connect(applications_, &CompanionApplications::settingsChanged, this, &CreatoraCompanion::saveSettings);
     connect(applications_, &CompanionApplications::snapshotChanged, this, &CreatoraCompanion::sendApplicationSnapshot);
     connect(tabs, &QTabWidget::currentChanged, this, [this, automationTab](int index) {
@@ -626,6 +682,8 @@ void CreatoraCompanion::shutdown()
 {
     if (shuttingDown_) return;
     shuttingDown_ = true;
+    statusMetricsTimer_.stop();
+    delete statusMetricsLabel_.data();
     obs_frontend_remove_event_callback(&CreatoraCompanion::frontendEvent, this);
     bitrateTimer_.stop();
     desiredConnected_ = false;
@@ -1747,6 +1805,7 @@ void CreatoraCompanion::loadSettings()
         QJsonArray files;
         QJsonObject credentials, automation, applications;
         bool autoConnect = false;
+        QStringList statusMetrics{"ram", "render"};
         if (auto settings = companionSettings()) {
             url = settings->value("url", url).toString();
             const auto encryptedCredentials = settings->value("encrypted_credentials").toByteArray();
@@ -1758,6 +1817,7 @@ void CreatoraCompanion::loadSettings()
                 blog(LOG_INFO, "[Creatora] Replaced legacy unpaired test URL with production URL");
             }
             autoConnect = settings->value("auto_connect", false).toBool();
+            statusMetrics = settings->value("status_metrics", statusMetrics).toStringList();
             files = QJsonDocument::fromJson(settings->value("allowed_files").toByteArray()).array();
             applications = QJsonDocument::fromJson(settings->value("applications").toByteArray()).object();
             if (!encryptedCredentials.isEmpty())
@@ -1766,7 +1826,7 @@ void CreatoraCompanion::loadSettings()
             if (!encryptedAutomation.isEmpty())
                 automation = QJsonDocument::fromJson(unprotect(QByteArray::fromBase64(encryptedAutomation))).object();
         }
-        QMetaObject::invokeMethod(this, [this, url, autoConnect, files, credentials, automation, applications] {
+        QMetaObject::invokeMethod(this, [this, url, autoConnect, files, credentials, automation, applications, statusMetrics] {
             if (shuttingDown_) return;
             baseUrl_ = url;
             urlInput_->setText(url);
@@ -1793,6 +1853,16 @@ void CreatoraCompanion::loadSettings()
             }
             showAutomationForm(automationDraft_.isEmpty() ? automationBase_ : automationDraft_);
             applications_->load(applications);
+            statusMetrics_.clear();
+            for (const auto &metric : statusMetricsOptions) {
+                const auto id = QString::fromLatin1(metric.id);
+                auto *checkbox = statusMetricOptions_.value(id);
+                const QSignalBlocker blocked(checkbox);
+                const bool enabled = statusMetrics.contains(id);
+                checkbox->setChecked(enabled);
+                if (enabled) statusMetrics_.append(id);
+            }
+            updateStatusMetrics();
             setEnabled(true);
             setStatus(deviceId_.isEmpty() ? "Not paired" : "Paired · disconnected");
             if (autoConnect && !refreshToken_.isEmpty())
@@ -1811,14 +1881,64 @@ void CreatoraCompanion::saveSettings()
                                  {"path", item->data(Qt::UserRole + 1).toString()}});
     }
     QMetaObject::invokeMethod(background_, [url = baseUrl_, autoConnect = autoConnect_->isChecked(), files,
-                                           applications = applications_->settings()] {
+                                           applications = applications_->settings(), statusMetrics = statusMetrics_] {
         if (auto settings = companionSettings()) {
             settings->setValue("url", url);
             settings->setValue("auto_connect", autoConnect);
             settings->setValue("allowed_files", QJsonDocument(files).toJson(QJsonDocument::Compact));
             settings->setValue("applications", QJsonDocument(applications).toJson(QJsonDocument::Compact));
+            settings->setValue("status_metrics", statusMetrics);
         }
     }, Qt::QueuedConnection);
+}
+
+void CreatoraCompanion::updateStatusMetrics()
+{
+    if (shuttingDown_) return;
+    if (statusMetrics_.isEmpty()) {
+        statusMetricsTimer_.stop();
+        if (statusMetricsLabel_) statusMetricsLabel_->hide();
+        return;
+    }
+    if (!statusMetricsTimer_.isActive()) statusMetricsTimer_.start();
+    if (!statusMetricsLabel_) {
+        auto *window = qobject_cast<QMainWindow *>(static_cast<QWidget *>(obs_frontend_get_main_window()));
+        auto *bar = window ? window->findChild<QStatusBar *>(Qt::FindDirectChildrenOnly) : nullptr;
+        if (!bar) return;
+        statusMetricsLabel_ = new QLabel(bar);
+        statusMetricsLabel_->setObjectName("creatoraStatusMetrics");
+        bar->addPermanentWidget(statusMetricsLabel_);
+    }
+    QStringList values, descriptions;
+    for (const auto &metric : statusMetricsOptions) {
+        const auto id = QString::fromLatin1(metric.id);
+        if (!statusMetrics_.contains(id)) continue;
+        QString value;
+        if (id == "ram") {
+            value = QString("RAM %1 MiB").arg(os_get_proc_resident_size() / 1048576.0, 0, 'f', 0);
+        } else if (id == "render") {
+            value = frameMetric("Render missed", obs_get_lagged_frames(), obs_get_total_frames());
+        } else if (id == "encoding") {
+            auto *video = obs_get_video();
+            value = video ? frameMetric("Encode skipped", video_output_get_skipped_frames(video),
+                                        video_output_get_total_frames(video)) : QString("Encode skipped —");
+        } else if (id == "network") {
+            std::unique_ptr<obs_output_t, decltype(&obs_output_release)> output(
+                obs_frontend_get_streaming_output(), obs_output_release);
+            value = output && obs_output_active(output.get())
+                ? frameMetric("Network dropped", obs_output_get_frames_dropped(output.get()),
+                              obs_output_get_total_frames(output.get()))
+                : QString("Network dropped —");
+        } else if (id == "renderTime") {
+            value = QString("Render %1 ms").arg(obs_get_average_frame_time_ns() / 1000000.0, 0, 'f', 1);
+        }
+        values.append(value);
+        descriptions.append(QString::fromUtf8(metric.label));
+    }
+    statusMetricsLabel_->setText(values.join("  ·  "));
+    statusMetricsLabel_->setToolTip(descriptions.join("\n") +
+        "\nFrame counts use OBS counters and are independent of resets in the Statistics dock.");
+    statusMetricsLabel_->show();
 }
 
 void CreatoraCompanion::persistSecrets(const QJsonObject &data, std::function<void(bool)> done)

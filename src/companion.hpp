@@ -9,6 +9,7 @@
 #include <QHash>
 #include <QElapsedTimer>
 #include <QPointer>
+#include <QStringList>
 #include <memory>
 #include <obs-frontend-api.h>
 #include "bitrate-switcher.hpp"
@@ -49,6 +50,11 @@ private:
     void *allowedFileIoThread_ = nullptr;
 #endif
     QTimer pairingPoll_, retryTimer_, tokenRefresh_, fileSyncTimer_;
+    QTimer statusMetricsTimer_;
+    QStringList statusMetrics_;
+    QHash<QString, QCheckBox *> statusMetricOptions_;
+    QPointer<QLabel> statusMetricsLabel_;
+    void updateStatusMetrics();
     QSet<QString> seen_;
     QQueue<QString> seenOrder_;
     QHash<QString, qint64> recentScreenshots_;

@@ -81,6 +81,8 @@ add_library(creatora-obs-companion MODULE
   src/companion-io.hpp
   src/companion-applications.cpp
   src/companion-applications.hpp
+  src/multistream.cpp
+  src/multistream.hpp
 )
 target_compile_definitions(creatora-obs-companion PRIVATE
   CREATORA_PLUGIN_VERSION="${PROJECT_VERSION}"
