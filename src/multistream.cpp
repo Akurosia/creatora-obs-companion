@@ -6,9 +6,11 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
+#include <QElapsedTimer>
 #include <QComboBox>
 #include <QFileDialog>
 #include <QFormLayout>
+#include <QGridLayout>
 #include <QGroupBox>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -101,6 +103,7 @@ QSize resolution(const QString &text)
 
 using ObsData = std::unique_ptr<obs_data_t, decltype(&obs_data_release)>;
 using Encoder = std::unique_ptr<obs_encoder_t, decltype(&obs_encoder_release)>;
+using Source = std::unique_ptr<obs_source_t, decltype(&obs_source_release)>;
 ObsData obsSettings(const QJsonObject &object)
 {
     return {obs_data_create_from_json(QJsonDocument(object).toJson(QJsonDocument::Compact).constData()),
@@ -109,6 +112,27 @@ ObsData obsSettings(const QJsonObject &object)
 
 struct VideoView {
     obs_view_t *view = obs_view_create();
+    bool followsProgram = true;
+
+    bool selectScene(const QString &name)
+    {
+        Source source(name.isEmpty() ? obs_get_output_source(0) : obs_get_source_by_name(name.toUtf8().constData()),
+                      obs_source_release);
+        if (!view || !source || (!name.isEmpty() && obs_source_get_type(source.get()) != OBS_SOURCE_TYPE_SCENE))
+            return false;
+        obs_view_set_source(view, 0, source.get());
+        followsProgram = name.isEmpty();
+        return true;
+    }
+
+    void updateProgram()
+    {
+        if (!followsProgram) return;
+        const Source program(obs_get_output_source(0), obs_source_release);
+        const Source current(obs_view_get_source(view, 0), obs_source_release);
+        if (program && program.get() != current.get()) obs_view_set_source(view, 0, program.get());
+    }
+
     ~VideoView()
     {
         if (view) {
@@ -152,11 +176,35 @@ struct RunningOutput {
         else obs_output_force_stop(output);
     }
 
+    QString sampleBitrate(bool live)
+    {
+        if (!live) {
+            bitrateClock.invalidate();
+            bitrate.clear();
+            return {};
+        }
+        const auto bytes = obs_output_get_total_bytes(output);
+        if (!bitrateClock.isValid() || bytes < lastBytes) {
+            bitrateClock.start();
+            lastBytes = bytes;
+            bitrate.clear();
+        } else if (const auto elapsed = bitrateClock.elapsed(); elapsed >= 1000) {
+            const auto kbps = qRound64(double(bytes - lastBytes) * 8.0 / double(elapsed));
+            bitrate = QString("%L1 kb/s").arg(kbps);
+            bitrateClock.restart();
+            lastBytes = bytes;
+        }
+        return bitrate.isEmpty() ? QString("— kb/s") : bitrate;
+    }
+
     obs_service_t *service = nullptr;
     obs_output_t *output = nullptr;
     std::shared_ptr<VideoView> videoView;
     std::atomic<int> result{0};
     bool stopping = false;
+    QElapsedTimer bitrateClock;
+    uint64_t lastBytes = 0;
+    QString bitrate;
 };
 
 struct Entry {
@@ -168,18 +216,29 @@ struct Entry {
 struct DestinationRow : QWidget {
     DestinationRow()
     {
-        auto *layout = new QHBoxLayout(this);
+        auto *layout = new QGridLayout(this);
         layout->setContentsMargins(6, 3, 6, 3);
         enabled = new QCheckBox(this);
         enabled->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
         enabled->setMinimumWidth(enabled->style()->pixelMetric(QStyle::PM_IndicatorWidth, nullptr, enabled) + 4);
         action = new QPushButton("Start", this);
-        layout->addWidget(enabled, 1);
-        layout->addWidget(action);
+        bitrate = new QLabel(this);
+        bitrate->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        bitrate->setToolTip("Measured bitrate sent to this destination");
+        scene = new QPushButton("Scene…", this);
+        layout->addWidget(enabled, 0, 0);
+        layout->addWidget(action, 0, 1);
+        layout->addWidget(bitrate, 1, 0);
+        layout->addWidget(scene, 1, 1);
+        layout->setColumnStretch(0, 1);
+        bitrate->hide();
+        scene->hide();
     }
 
     QCheckBox *enabled;
     QPushButton *action;
+    QLabel *bitrate;
+    QPushButton *scene;
 };
 
 QJsonObject compatibleExport(const std::vector<Entry> &entries, int selected = -1)
@@ -594,6 +653,49 @@ struct MultistreamDock::State {
         return std::any_of(entries.begin(), entries.end(), [](const Entry &entry) { return bool(entry.running); });
     }
 
+    void chooseLiveScene(const Entry &entry, QPushButton *button)
+    {
+        if (!entry.running || !entry.running->videoView || entry.running->stopping || entry.running->result.load() != 0)
+            return;
+        const auto id = entry.config.id;
+        const std::weak_ptr<VideoView> currentView = entry.running->videoView;
+        auto &view = *entry.running->videoView;
+        const Source current(obs_view_get_source(view.view, 0), obs_source_release);
+        const bool shared = std::count_if(entries.begin(), entries.end(), [&view](const Entry &peer) {
+            return peer.running && peer.running->videoView.get() == &view && !peer.running->stopping &&
+                peer.running->result.load() == 0;
+        }) > 1;
+        QMenu menu(owner);
+        if (shared) menu.addSection("Applies to destinations sharing this video encoder");
+        auto addScene = [&menu](const QString &label, const QString &name, bool selected) {
+            auto *action = menu.addAction(label);
+            action->setData(name);
+            action->setCheckable(true);
+            action->setChecked(selected);
+        };
+        addScene("OBS program output", {}, view.followsProgram);
+        obs_frontend_source_list scenes{};
+        obs_frontend_get_scenes(&scenes);
+        for (size_t index = 0; index < scenes.sources.num; ++index) {
+            auto *source = scenes.sources.array[index];
+            const auto name = QString::fromUtf8(obs_source_get_name(source));
+            addScene(QString(name).replace("&", "&&"), name, !view.followsProgram && source == current.get());
+        }
+        obs_frontend_source_list_free(&scenes);
+
+        const auto *choice = menu.exec(button->mapToGlobal(QPoint(0, button->height())));
+        if (closed || !choice) return;
+        const auto target = std::find_if(entries.begin(), entries.end(), [&id](const Entry &candidate) {
+            return candidate.config.id == id;
+        });
+        const auto activeView = currentView.lock();
+        if (!activeView || target == entries.end() || !target->running || target->running->videoView != activeView ||
+            target->running->stopping || target->running->result.load() != 0)
+            return;
+        if (!activeView->selectScene(choice->data().toString()))
+            QMessageBox::warning(owner, "Creatora Multistream", "The chosen scene is no longer available.");
+    }
+
     void showMenu(const QPoint &position, QListWidgetItem *item, bool includeSelection = false)
     {
         if (closed) return;
@@ -662,6 +764,12 @@ struct MultistreamDock::State {
             if (entry.running) entry.running->stop();
             else startOutput(entry);
             refresh();
+        });
+        QObject::connect(row->scene, &QPushButton::clicked, row, [this, item, row] {
+            const int index = list->row(item);
+            if (closed || index < 0) return;
+            list->setCurrentItem(item);
+            chooseLiveScene(entries[size_t(index)], row->scene);
         });
     }
 
@@ -945,18 +1053,9 @@ struct MultistreamDock::State {
         const int divisor = config.video["fps-denominator"].toInt(1);
         if (divisor < 1 || divisor > 16 || (divisor > 1 && !obs_encoder_set_frame_rate_divisor(encoder.get(), uint32_t(divisor))))
             return {nullptr, obs_encoder_release};
-        auto *media = obs_get_video();
-        const auto scene = config.video["scene"].toString();
-        if (!scene.isEmpty()) {
-            std::unique_ptr<obs_source_t, decltype(&obs_source_release)> source(
-                obs_get_source_by_name(scene.toUtf8().constData()), obs_source_release);
-            if (!source || obs_source_get_type(source.get()) != OBS_SOURCE_TYPE_SCENE)
-                return {nullptr, obs_encoder_release};
-            running.videoView = std::make_shared<VideoView>();
-            if (!running.videoView->view) return {nullptr, obs_encoder_release};
-            obs_view_set_source(running.videoView->view, 0, source.get());
-            media = obs_view_add(running.videoView->view);
-        }
+        running.videoView = std::make_shared<VideoView>();
+        if (!running.videoView->selectScene(config.video["scene"].toString())) return {nullptr, obs_encoder_release};
+        auto *media = obs_view_add(running.videoView->view);
         if (!media) return {nullptr, obs_encoder_release};
         obs_encoder_set_video(encoder.get(), media);
         return encoder;
@@ -987,6 +1086,7 @@ struct MultistreamDock::State {
         for (size_t index = 0; index < entries.size() && int(index) < list->count(); ++index) {
             auto &entry = entries[index];
             QString state = entry.config.enabled ? "Idle" : "Disabled";
+            bool live = false;
             if (entry.running) {
                 const int result = entry.running->result.load();
                 if (result != 0) {
@@ -996,7 +1096,10 @@ struct MultistreamDock::State {
                     auto *output = entry.running->output;
                     if (entry.running->stopping) state = "Stopping";
                     else if (obs_output_reconnecting(output)) state = "Reconnecting";
-                    else if (obs_output_active(output)) state = "Live";
+                    else if (obs_output_active(output)) {
+                        live = true;
+                        state = "Live";
+                    }
                     else state = "Connecting";
                 }
             }
@@ -1008,10 +1111,23 @@ struct MultistreamDock::State {
             row->enabled->setChecked(entry.config.enabled);
             row->enabled->setEnabled(writable);
             row->enabled->setText(QString(entry.config.name).replace("&", "&&") + " · " + state);
-            row->enabled->setToolTip(entry.config.name.toHtmlEscaped() + " · " + state);
+            const auto bitrate = entry.running ? entry.running->sampleBitrate(live) : QString{};
+            row->enabled->setToolTip(entry.config.name.toHtmlEscaped() + " · " + state +
+                                     (bitrate.isEmpty() ? QString{} : " · " + bitrate));
             row->action->setText(entry.running ? "Stop" : "Start");
             row->action->setAccessibleName(row->action->text() + " " + entry.config.name);
             row->action->setEnabled(entry.running ? !entry.running->stopping : entry.config.enabled);
+            const auto view = entry.running ? entry.running->videoView : nullptr;
+            if (view && !entry.running->stopping) view->updateProgram();
+            row->bitrate->setText(bitrate);
+            row->bitrate->setVisible(live);
+            row->scene->setVisible(bool(entry.running));
+            row->scene->setEnabled(view && !entry.running->stopping);
+            row->scene->setAccessibleName("Scene for " + entry.config.name);
+            row->scene->setToolTip(view ? "Change the live scene"
+                                       : "This destination follows the shared OBS video encoder");
+            const QSize rowSize(0, row->sizeHint().height());
+            if (item->sizeHint() != rowSize) item->setSizeHint(rowSize);
         }
         const auto *entry = selected();
         const bool running = hasRunningOutput();

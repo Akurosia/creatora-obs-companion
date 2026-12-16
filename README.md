@@ -18,6 +18,8 @@ Open **Docks → Creatora Multistream** in OBS. Drag the dock by its title bar t
 
 The editor offers separate destination, encoder, and output settings. Share OBS streaming or recording encoders, share a custom profile with another destination, or select an installed encoder and configure its settings. Custom profiles can select a scene, resolution, frame-rate divisor, audio mixer, and VOD track. If a shared OBS encoder is unavailable, start its corresponding OBS output first.
 
+Each live destination displays its measured outgoing bitrate. For custom video profiles, use **Scene…** to switch scenes or follow OBS Program without restarting the output. Destinations sharing the same custom video encoder switch together. Destinations using the OBS streaming or recording encoder follow that encoder's feed. Live scene selections apply until the output stops.
+
 Right-click empty space in the dock to add a destination or import and export all destinations. Right-click a destination to edit, remove, or export it by itself. These actions are also available under **Menu**. The bottom button starts all enabled destinations or stops all active outputs.
 
 Imports append RTMP and RTMPS destinations, preserve shared encoder profiles, and require confirmation. Portable files contain stream keys and passwords in plain text. The Companion's saved settings remain encrypted for your Windows user.
