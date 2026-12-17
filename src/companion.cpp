@@ -143,6 +143,91 @@ QString switchScene(const QString &name)
     return valid ? QStringLiteral("ok") : QStringLiteral("not_a_scene");
 }
 
+QString activatePanicScene(const QJsonObject &args)
+{
+    const auto sceneName = args.value("scene").toString().toUtf8();
+    const auto cameraName = args.value("camera").toString().toUtf8();
+    const auto micName = args.value("microphone").toString().toUtf8();
+    if (sceneName.isEmpty() || cameraName.isEmpty() || micName.isEmpty() ||
+        sceneName.size() > 1024 || cameraName.size() > 1024 || micName.size() > 1024)
+        return "invalid_arguments";
+
+    using Source = std::unique_ptr<obs_source_t, decltype(&obs_source_release)>;
+    Source sceneSource(obs_get_source_by_name(sceneName.constData()), obs_source_release);
+    Source camera(obs_get_source_by_name(cameraName.constData()), obs_source_release);
+    Source mic(obs_get_source_by_name(micName.constData()), obs_source_release);
+    auto *scene = sceneSource ? obs_scene_from_source(sceneSource.get()) : nullptr;
+    if (!scene || obs_source_get_type(sceneSource.get()) != OBS_SOURCE_TYPE_SCENE) return "scene_not_found";
+    if (!camera || obs_source_get_type(camera.get()) != OBS_SOURCE_TYPE_INPUT ||
+        !(obs_source_get_output_flags(camera.get()) & OBS_SOURCE_VIDEO)) return "camera_not_found";
+    if (!mic || obs_source_get_type(mic.get()) != OBS_SOURCE_TYPE_INPUT ||
+        !(obs_source_get_output_flags(mic.get()) & OBS_SOURCE_AUDIO) ||
+        (obs_source_get_output_flags(mic.get()) & OBS_SOURCE_VIDEO)) return "microphone_not_found";
+
+    struct Selection {
+        obs_source_t *camera;
+        obs_source_t *mic;
+        obs_sceneitem_t *cameraItem = nullptr;
+        obs_sceneitem_t *micItem = nullptr;
+    } selected{camera.get(), mic.get()};
+    obs_scene_enum_items(scene, [](obs_scene_t *, obs_sceneitem_t *item, void *data) {
+        auto &selection = *static_cast<Selection *>(data);
+        auto *source = obs_sceneitem_get_source(item);
+        if (source == selection.camera) selection.cameraItem = item;
+        if (source == selection.mic) selection.micItem = item;
+        return true;
+    }, &selected);
+    if (!selected.cameraItem) return "camera_not_in_scene";
+    bool globalMic = false;
+    for (uint32_t index = 1; index < MAX_CHANNELS; ++index) {
+        Source output(obs_get_output_source(index), obs_source_release);
+        if (output.get() == mic.get()) globalMic = true;
+    }
+    if (!selected.micItem && !globalMic) return "microphone_not_in_scene";
+
+    Source transition(obs_get_output_source(0), obs_source_release);
+    if (!transition) return "transition_not_found";
+    const auto transitionTime = obs_transition_get_time(transition.get());
+    if (transitionTime > 0.0f && transitionTime < 1.0f) return "transition_in_progress";
+    obs_frontend_source_list transitions{};
+    obs_frontend_get_transitions(&transitions);
+    QByteArray cut;
+    for (size_t index = 0; index < transitions.sources.num; ++index) {
+        auto *source = transitions.sources.array[index];
+        if (qstrcmp(obs_source_get_id(source), "cut_transition") == 0) {
+            cut = obs_source_get_name(source);
+            break;
+        }
+    }
+    obs_frontend_source_list_free(&transitions);
+    if (cut.isEmpty()) return "cut_transition_not_found";
+
+    obs_enum_sources([](void *data, obs_source_t *source) {
+        if (obs_source_get_output_flags(source) & OBS_SOURCE_AUDIO)
+            obs_source_set_muted(source, source != data);
+        return true;
+    }, mic.get());
+    for (uint32_t index = 1; index < MAX_CHANNELS; ++index) {
+        Source output(obs_get_output_source(index), obs_source_release);
+        if (output && (obs_source_get_output_flags(output.get()) & OBS_SOURCE_AUDIO))
+            obs_source_set_muted(output.get(), output.get() != mic.get());
+    }
+    obs_scene_enum_items(scene, [](obs_scene_t *, obs_sceneitem_t *item, void *data) {
+        const auto &selection = *static_cast<Selection *>(data);
+        obs_sceneitem_set_visible(item, item == selection.cameraItem || item == selection.micItem);
+        return true;
+    }, &selected);
+    std::unique_ptr<obs_data_t, decltype(&obs_data_release)> settings(
+        obs_source_get_private_settings(sceneSource.get()), obs_data_release);
+    const bool hadOverride = obs_data_has_user_value(settings.get(), "transition");
+    const QByteArray previousTransition = obs_data_get_string(settings.get(), "transition");
+    obs_data_set_string(settings.get(), "transition", cut.constData());
+    obs_frontend_set_current_scene(sceneSource.get());
+    if (hadOverride) obs_data_set_string(settings.get(), "transition", previousTransition.constData());
+    else obs_data_unset_user_value(settings.get(), "transition");
+    return "ok";
+}
+
 // Use OBS's own config root: a portable OBS installation keeps this file
 // alongside its own config, independently of other OBS installations.
 std::unique_ptr<QSettings> companionSettings()
@@ -639,7 +724,7 @@ CreatoraCompanion::CreatoraCompanion(QWidget *parent) : QWidget(parent)
                           {"stream_automation", true}, {"stream_automation_editor", true},
                           {"application_launcher", true},
                           {"capabilities", QJsonArray{"scene.switch", "sceneitem.visibility", "input.mute", "source.screenshot",
-                                                     "file.read", "sceneitem.move", "output.control"}},
+                                                     "file.read", "sceneitem.move", "output.control", "input.volume", "scene.panic"}},
                           {"inventory", inventory}};
         socket_.sendTextMessage(QString::fromUtf8(QJsonDocument(hello).toJson(QJsonDocument::Compact)));
     });
@@ -1669,6 +1754,32 @@ void CreatoraCompanion::processCommand(const QJsonObject &message)
         else if (raidOccurredAt <= 0 || raidOccurredAt < streamStartedAtMs_) reason = "raid_from_previous_stream";
         else if (!obs_frontend_streaming_active()) reason = "not_streaming";
         else { obs_frontend_streaming_stop(); ok = true; reason = "ok"; }
+    } else if (action == "scene.panic") {
+        reason = grantedPermissions_.contains(QJsonValue(QStringLiteral("scene.panic")))
+            ? activatePanicScene(args) : QStringLiteral("permission_denied");
+        ok = reason == "ok";
+    } else if (action == "input.volume") {
+        const auto name = args.value("input").toString();
+        const auto mode = args.value("mode").toString();
+        const auto percent = args.value("value").toDouble(-1);
+        if (!grantedPermissions_.contains(QJsonValue(QStringLiteral("input.volume"))))
+            reason = "permission_denied";
+        else if (name.isEmpty() || name.size() > 256 || !std::isfinite(percent) || percent < 0 || percent > 100 ||
+            (mode != "set" && mode != "increase" && mode != "decrease")) reason = "invalid_arguments";
+        else {
+            std::unique_ptr<obs_source_t, decltype(&obs_source_release)> source(
+                obs_get_source_by_name(name.toUtf8().constData()), obs_source_release);
+            if (!source) reason = "input_not_found";
+            else if (!(obs_source_get_output_flags(source.get()) & OBS_SOURCE_AUDIO)) reason = "not_audio_input";
+            else {
+                const auto amount = float(percent / 100);
+                const auto current = obs_source_get_volume(source.get());
+                const auto volume = mode == "set" ? amount : mode == "increase" ? current + amount : current - amount;
+                const auto maximum = mode == "set" ? 1.0f : std::max(1.0f, current);
+                obs_source_set_volume(source.get(), std::clamp(volume, 0.0f, maximum));
+                ok = true; reason = "ok";
+            }
+        }
     } else if (action == "input.mute") {
         const QString name = args.value("input").toString();
         if (!name.isEmpty() && name.size() <= 256 && args.value("muted").isBool()) {
