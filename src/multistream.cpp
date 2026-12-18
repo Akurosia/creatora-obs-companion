@@ -6,6 +6,7 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
+#include <QDesktopServices>
 #include <QElapsedTimer>
 #include <QComboBox>
 #include <QFileDialog>
@@ -25,17 +26,21 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QScrollArea>
+#include <QScreen>
 #include <QSet>
 #include <QSignalBlocker>
 #include <QSpinBox>
+#include <QStackedWidget>
 #include <QStyle>
 #include <QTabWidget>
 #include <QTimer>
+#include <QToolButton>
 #include <QUrl>
 #include <QUuid>
 #include <algorithm>
 #include <atomic>
 #include <functional>
+#include <optional>
 #include <vector>
 
 bool loadMultistreamSettings(QJsonObject &data);
@@ -90,6 +95,24 @@ bool validServer(const QString &server)
     const QUrl url(server, QUrl::StrictMode);
     return url.isValid() && (url.scheme() == "rtmp" || url.scheme() == "rtmps") && !url.host().isEmpty() &&
            url.userInfo().isEmpty() && !url.hasFragment();
+}
+
+struct DashboardLink {
+    QUrl url;
+    QString title;
+};
+
+DashboardLink dashboardLink(const QString &server)
+{
+    const auto host = QUrl(server, QUrl::StrictMode).host().toLower();
+    const auto matches = [&host](const QString &domain) {
+        return host == domain || host.endsWith('.' + domain);
+    };
+    if (matches("youtube.com"))
+        return {QUrl("https://www.youtube.com/live_dashboard"), "Open YouTube Live Control Room"};
+    if (matches("twitch.tv") || matches("live-video.net"))
+        return {QUrl("https://dashboard.twitch.tv/"), "Open Twitch Creator Dashboard"};
+    return {};
 }
 
 QSize resolution(const QString &text)
@@ -222,12 +245,17 @@ struct DestinationRow : QWidget {
         enabled->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
         enabled->setMinimumWidth(enabled->style()->pixelMetric(QStyle::PM_IndicatorWidth, nullptr, enabled) + 4);
         action = new QPushButton("Start", this);
+        dashboard = new QToolButton(this);
+        dashboard->setText(QStringLiteral("↗"));
+        dashboard->setMinimumWidth(24);
+        dashboard->hide();
         bitrate = new QLabel(this);
         bitrate->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         bitrate->setToolTip("Measured bitrate sent to this destination");
         scene = new QPushButton("Scene…", this);
         layout->addWidget(enabled, 0, 0);
         layout->addWidget(action, 0, 1);
+        layout->addWidget(dashboard, 0, 2);
         layout->addWidget(bitrate, 1, 0);
         layout->addWidget(scene, 1, 1);
         layout->setColumnStretch(0, 1);
@@ -237,6 +265,7 @@ struct DestinationRow : QWidget {
 
     QCheckBox *enabled;
     QPushButton *action;
+    QToolButton *dashboard;
     QLabel *bitrate;
     QPushButton *scene;
 };
@@ -392,7 +421,7 @@ public:
         populate();
     }
 
-    bool read(QJsonObject &profile, QString &source)
+    bool read(QJsonObject &profile, QString &source, bool allocateProfileId = true)
     {
         const auto id = encoder_.currentData().toString();
         source.clear();
@@ -428,9 +457,17 @@ public:
                 if (track.toObject()["output_track"].toInt() != 1) tracks.append(track);
             profile["audioTracks"] = tracks;
         }
-        if (profile["id"].toString().isEmpty() || (profile != original_ && shared_.contains(profile["id"].toString())))
+        if (allocateProfileId &&
+            (profile["id"].toString().isEmpty() || (profile != original_ && shared_.contains(profile["id"].toString()))))
             profile["id"] = newId();
         return true;
+    }
+
+    void onEncoderChanged(QWidget *receiver, const std::function<void()> &callback)
+    {
+        connect(&encoder_, &QComboBox::currentIndexChanged, receiver, [receiver, callback] {
+            QTimer::singleShot(0, receiver, callback);
+        });
     }
 
 private:
@@ -563,6 +600,130 @@ private:
     QSpinBox divisor_;
     QWidget properties_;
     std::vector<std::function<void(QJsonObject &)>> values_;
+};
+
+class DestinationEditor : public QWidget {
+public:
+    DestinationEditor(const Destination &config, const std::vector<Entry> &entries)
+        : name(config.name), original_(config), server_(config.server), key_(config.key),
+          username_(config.username), password_(config.password), video_(true, config, entries),
+          audio_(false, config, entries), output_(QString::fromUtf8(QJsonDocument(config.output).toJson()))
+    {
+        auto *layout = new QVBoxLayout(this);
+        layout->setContentsMargins(0, 0, 0, 0);
+        auto *identity = new QFormLayout;
+        identity->addRow("Name", &name);
+        layout->addLayout(identity);
+        auto *sections = new QTabWidget(this);
+        layout->addWidget(sections);
+        auto *platform = new QWidget;
+        auto *form = new QFormLayout(platform);
+        sections->addTab(platform, "Destination");
+        key_.setEchoMode(QLineEdit::Password);
+        password_.setEchoMode(QLineEdit::Password);
+        server_.setPlaceholderText("rtmps://example.com/live");
+        enabled_.setChecked(config.enabled);
+        auth_.setChecked(config.auth);
+        username_.setEnabled(config.auth);
+        password_.setEnabled(config.auth);
+        connect(&auth_, &QCheckBox::toggled, &username_, &QLineEdit::setEnabled);
+        connect(&auth_, &QCheckBox::toggled, &password_, &QLineEdit::setEnabled);
+        form->addRow(&enabled_);
+        form->addRow("Server URL", &server_);
+        form->addRow("Stream key", &key_);
+        form->addRow(&auth_);
+        form->addRow("Username", &username_);
+        form->addRow("Password", &password_);
+        auto *showKey = new QCheckBox("Show stream key", platform);
+        connect(showKey, &QCheckBox::toggled, &key_, [this](bool shown) {
+            key_.setEchoMode(shown ? QLineEdit::Normal : QLineEdit::Password);
+        });
+        form->addRow(showKey);
+        auto *encoding = new QScrollArea;
+        encoding->setWidgetResizable(true);
+        auto *encoderPage = new QWidget;
+        encoding->setWidget(encoderPage);
+        auto *encoderLayout = new QHBoxLayout(encoderPage);
+        encoderLayout->addWidget(&video_, 2, Qt::AlignTop);
+        encoderLayout->addWidget(&audio_, 1, Qt::AlignTop);
+        encoderLayout->setSizeConstraint(QLayout::SetMinimumSize);
+        sections->addTab(encoding, "Video & audio");
+        auto *behavior = new QWidget;
+        auto *outputForm = new QFormLayout(behavior);
+        autoStart_.setChecked(config.autoStart);
+        autoStop_.setChecked(config.autoStop);
+        outputForm->addRow(&autoStart_);
+        outputForm->addRow(&autoStop_);
+        outputForm->addRow("Advanced OBS output settings (JSON)", &output_);
+        sections->addTab(behavior, "Output & sync");
+        QString error;
+        baseline_ = read(error, false);
+    }
+
+    QSize encoderSizeHint() const
+    {
+        const auto video = video_.sizeHint().expandedTo(video_.minimumSizeHint());
+        const auto audio = audio_.sizeHint().expandedTo(audio_.minimumSizeHint());
+        return QSize(video.width() + audio.width() + 56,
+                     qMax(video.height(), audio.height()) + 100);
+    }
+
+    void onEncoderChanged(const std::function<void()> &callback)
+    {
+        video_.onEncoderChanged(this, callback);
+        audio_.onEncoderChanged(this, callback);
+    }
+
+    std::optional<Destination> draft(QString &error)
+    {
+        const auto candidate = read(error, false);
+        if (!candidate) return std::nullopt;
+        if (baseline_ && candidate->json() == baseline_->json()) return original_;
+        return read(error, true);
+    }
+
+    QLineEdit name;
+
+private:
+    std::optional<Destination> read(QString &error, bool allocateProfileIds)
+    {
+        Destination config = original_;
+        const auto address = server_.text().trimmed();
+        if (name.text().trimmed().isEmpty() || key_.text().trimmed().isEmpty() || !validServer(address) ||
+            (auth_.isChecked() && (username_.text().trimmed().isEmpty() || password_.text().isEmpty()))) {
+            error = "Enter a name, RTMP or RTMPS server without embedded credentials, and stream key.";
+            return std::nullopt;
+        }
+        const auto output = QJsonDocument::fromJson(output_.toPlainText().toUtf8());
+        if (!output.isObject()) {
+            error = "Advanced output settings must be a JSON object.";
+            return std::nullopt;
+        }
+        if (!video_.read(config.video, config.videoSource, allocateProfileIds) ||
+            !audio_.read(config.audio, config.audioSource, allocateProfileIds)) {
+            error = "Use an even width and height in the format 1920x1080, or leave resolution empty.";
+            return std::nullopt;
+        }
+        config.name = name.text().trimmed();
+        config.server = QUrl(address, QUrl::StrictMode).toString(QUrl::FullyEncoded);
+        config.key = key_.text().trimmed();
+        config.username = auth_.isChecked() ? username_.text() : QString{};
+        config.password = auth_.isChecked() ? password_.text() : QString{};
+        config.auth = auth_.isChecked();
+        config.autoStart = autoStart_.isChecked();
+        config.autoStop = autoStop_.isChecked();
+        config.enabled = enabled_.isChecked();
+        config.output = output.object();
+        return config;
+    }
+
+    Destination original_;
+    QLineEdit server_, key_, username_, password_;
+    EncoderEditor video_, audio_;
+    QPlainTextEdit output_;
+    QCheckBox enabled_{"Enable destination"}, auth_{"Use server authentication"};
+    QCheckBox autoStart_{"Start with OBS streaming"}, autoStop_{"Stop with OBS streaming"};
+    std::optional<Destination> baseline_;
 };
 }
 
@@ -717,8 +878,8 @@ struct MultistreamDock::State {
             edit = menu.addAction("Edit destination");
             remove = menu.addAction("Remove destination");
             exportOne = menu.addAction("Export destination…");
-            edit->setEnabled(writable && !entries[size_t(row)].running);
-            remove->setEnabled(edit->isEnabled());
+            edit->setEnabled(writable);
+            remove->setEnabled(writable && !entries[size_t(row)].running);
         }
         auto *action = menu.exec(position);
         if (closed || !action) return;
@@ -734,9 +895,6 @@ struct MultistreamDock::State {
     {
         auto *item = new QListWidgetItem;
         auto *row = new DestinationRow;
-        const int rowMinimum = row->minimumSizeHint().width() + 2 * list->frameWidth() +
-            list->style()->pixelMetric(QStyle::PM_ScrollBarExtent, nullptr, list);
-        list->setMinimumWidth(qMax(list->minimumWidth(), rowMinimum));
         item->setSizeHint(QSize(0, row->sizeHint().height()));
         list->addItem(item);
         list->setItemWidget(item, row);
@@ -764,6 +922,12 @@ struct MultistreamDock::State {
             if (entry.running) entry.running->stop();
             else startOutput(entry);
             refresh();
+        });
+        QObject::connect(row->dashboard, &QToolButton::clicked, row, [this, item] {
+            const int index = list->row(item);
+            if (closed || index < 0) return;
+            const auto link = dashboardLink(entries[size_t(index)].config.server);
+            if (!link.url.isEmpty()) QDesktopServices::openUrl(link.url);
         });
         QObject::connect(row->scene, &QPushButton::clicked, row, [this, item, row] {
             const int index = list->row(item);
@@ -844,113 +1008,173 @@ struct MultistreamDock::State {
     void configure(int row)
     {
         if (closed || !writable) return;
-        Destination config;
-        if (row >= 0) {
-            if (entries[size_t(row)].running) return;
-            config = entries[size_t(row)].config;
-        } else {
-            config.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
-        }
+        struct Draft {
+            Destination config;
+            DestinationEditor *editor = nullptr;
+        };
+        std::vector<Draft> drafts;
+        for (const auto &entry : entries) drafts.push_back({entry.config});
+
         QDialog dialog(owner);
-        dialog.setWindowTitle(row < 0 ? "Add stream destination" : "Edit stream destination");
-        dialog.resize(780, 650);
+        dialog.setWindowTitle("Edit streaming destinations");
+        dialog.resize(1200, 850);
         QVBoxLayout layout(&dialog);
-        QFormLayout identity;
-        QTabWidget sections;
-        layout.addLayout(&identity);
-        layout.addWidget(&sections);
-        QWidget platform;
-        QFormLayout form(&platform);
-        sections.addTab(&platform, "Destination");
-        QLineEdit name(config.name), server(config.server), key(config.key);
-        QLineEdit username(config.username), password(config.password);
-        key.setEchoMode(QLineEdit::Password);
-        password.setEchoMode(QLineEdit::Password);
-        server.setPlaceholderText("rtmps://example.com/live");
-        QCheckBox enabled("Enable destination"), auth("Use server authentication");
-        enabled.setChecked(config.enabled);
-        auth.setChecked(config.auth);
-        username.setEnabled(config.auth);
-        password.setEnabled(config.auth);
-        QObject::connect(&auth, &QCheckBox::toggled, &username, &QLineEdit::setEnabled);
-        QObject::connect(&auth, &QCheckBox::toggled, &password, &QLineEdit::setEnabled);
-        identity.addRow("Name", &name);
-        form.addRow(&enabled);
-        form.addRow("Server URL", &server);
-        form.addRow("Stream key", &key);
-        form.addRow(&auth);
-        form.addRow("Username", &username);
-        form.addRow("Password", &password);
-        QCheckBox showKey("Show stream key");
-        QObject::connect(&showKey, &QCheckBox::toggled, &key, [&key](bool shown) {
-            key.setEchoMode(shown ? QLineEdit::Normal : QLineEdit::Password);
-        });
-        form.addRow(&showKey);
-        QScrollArea encoding;
-        encoding.setWidgetResizable(true);
-        auto *encoderPage = new QWidget;
-        encoding.setWidget(encoderPage);
-        QHBoxLayout encoderLayout(encoderPage);
-        EncoderEditor video(true, config, entries), audio(false, config, entries);
-        encoderLayout.addWidget(&video, 2, Qt::AlignTop);
-        encoderLayout.addWidget(&audio, 1, Qt::AlignTop);
-        sections.addTab(&encoding, "Video & audio");
-        QWidget behavior;
-        QFormLayout outputForm(&behavior);
-        auto *autoStart = new QCheckBox("Start with OBS streaming", &behavior);
-        auto *autoStop = new QCheckBox("Stop with OBS streaming", &behavior);
-        autoStart->setChecked(config.autoStart);
-        autoStop->setChecked(config.autoStop);
-        QPlainTextEdit outputParameters(QString::fromUtf8(QJsonDocument(config.output).toJson()));
-        outputForm.addRow(autoStart);
-        outputForm.addRow(autoStop);
-        outputForm.addRow("Advanced OBS output settings (JSON)", &outputParameters);
-        sections.addTab(&behavior, "Output & sync");
+        auto *workspace = new QHBoxLayout;
+        layout.addLayout(workspace, 1);
+        auto *sidebar = new QVBoxLayout;
+        workspace->addLayout(sidebar);
+        QListWidget targets;
+        targets.setAccessibleName("Streaming destinations");
+        targets.setMinimumWidth(150);
+        targets.setMaximumWidth(240);
+        sidebar->addWidget(&targets, 1);
+        auto *controls = new QHBoxLayout;
+        sidebar->addLayout(controls);
+        QPushButton add("Add"), remove("Remove");
+        add.setAccessibleName("Add destination");
+        remove.setAccessibleName("Remove destination");
+        controls->addWidget(&add);
+        controls->addWidget(&remove);
+
+        QStackedWidget pages;
+        workspace->addWidget(&pages, 1);
+        auto *empty = new QLabel("Add a destination to configure a streaming target.");
+        empty->setAlignment(Qt::AlignCenter);
+        empty->setWordWrap(true);
+        pages.addWidget(empty);
         QLabel error;
         error.setWordWrap(true);
         layout.addWidget(&error);
         QDialogButtonBox buttons(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
         layout.addWidget(&buttons);
+
+        const auto findEntry = [this](const QString &id) {
+            return std::find_if(entries.begin(), entries.end(), [&id](const Entry &entry) {
+                return entry.config.id == id;
+            });
+        };
+        const auto isRunning = [this, &findEntry](const QString &id) {
+            const auto entry = findEntry(id);
+            return entry != entries.end() && bool(entry->running);
+        };
+        const auto fitEditor = [&](DestinationEditor *editor) {
+            const auto available = dialog.screen()->availableGeometry().size() - QSize(36, 80);
+            const auto content = editor->encoderSizeHint();
+            const auto preferred = QSize(content.width() + targets.width() + 54,
+                                         content.height() + 90).expandedTo(QSize(1200, 850));
+            dialog.resize(dialog.size().expandedTo(preferred).boundedTo(available));
+        };
+        const auto showTarget = [&](int selected) {
+            const bool exists = selected >= 0 && selected < int(drafts.size());
+            remove.setEnabled(exists && !isRunning(drafts[size_t(selected)].config.id));
+            error.clear();
+            if (!exists) {
+                pages.setCurrentWidget(empty);
+                return;
+            }
+            auto &draft = drafts[size_t(selected)];
+            if (!draft.editor) {
+                draft.editor = new DestinationEditor(draft.config, entries);
+                pages.addWidget(draft.editor);
+                auto *editor = draft.editor;
+                editor->onEncoderChanged([&, editor] {
+                    if (pages.currentWidget() == editor) fitEditor(editor);
+                });
+                auto *item = targets.item(selected);
+                QObject::connect(&draft.editor->name, &QLineEdit::textChanged, draft.editor, [item](const QString &text) {
+                    item->setText(text.trimmed().isEmpty() ? "New destination" : text.trimmed());
+                });
+            }
+            const bool running = isRunning(draft.config.id);
+            draft.editor->setEnabled(!running);
+            if (running) error.setText("Stop this destination before changing or removing it.");
+            pages.setCurrentWidget(draft.editor);
+            fitEditor(draft.editor);
+        };
+
+        QObject::connect(&targets, &QListWidget::currentRowChanged, &dialog, showTarget);
+        for (const auto &draft : drafts) targets.addItem(draft.config.name);
+        const auto appendTarget = [&] {
+            Destination config;
+            config.id = newId();
+            drafts.push_back({std::move(config)});
+            targets.addItem("New destination");
+            targets.setCurrentRow(targets.count() - 1);
+            drafts.back().editor->name.setFocus();
+        };
+        QObject::connect(&add, &QPushButton::clicked, &dialog, appendTarget);
+        QObject::connect(&remove, &QPushButton::clicked, &dialog, [&] {
+            const int selected = targets.currentRow();
+            if (selected < 0 || closed || isRunning(drafts[size_t(selected)].config.id)) return;
+            const auto id = drafts[size_t(selected)].config.id;
+            if (QMessageBox::question(&dialog, "Remove destination",
+                    "Remove this destination when you save?") != QMessageBox::Yes || closed || isRunning(id)) return;
+            {
+                const QSignalBlocker block(&targets);
+                if (auto *editor = drafts[size_t(selected)].editor) {
+                    pages.removeWidget(editor);
+                    delete editor;
+                }
+                drafts.erase(drafts.begin() + selected);
+                delete targets.takeItem(selected);
+                targets.setCurrentRow(qMin(selected, targets.count() - 1));
+            }
+            showTarget(targets.currentRow());
+        });
+        if (row < 0) appendTarget();
+        else targets.setCurrentRow(row);
+
+        std::vector<Destination> saved;
         QObject::connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
         QObject::connect(&buttons, &QDialogButtonBox::accepted, &dialog, [&] {
-            const QUrl url(server.text().trimmed(), QUrl::StrictMode);
-            if (name.text().trimmed().isEmpty() || key.text().trimmed().isEmpty() ||
-                !validServer(server.text().trimmed()) ||
-                (auth.isChecked() && (username.text().trimmed().isEmpty() || password.text().isEmpty()))) {
-                error.setText("Enter a name, RTMP or RTMPS server without embedded credentials, and stream key.");
-                return;
+            if (closed) return;
+            saved.clear();
+            QJsonArray targetsJson;
+            for (size_t index = 0; index < drafts.size(); ++index) {
+                auto &draft = drafts[index];
+                QString problem;
+                auto config = draft.editor ? draft.editor->draft(problem) : std::optional<Destination>(draft.config);
+                if (config && config->json() != draft.config.json() && isRunning(config->id)) {
+                    config.reset();
+                    problem = "Stop this destination before changing its settings.";
+                }
+                if (!config) {
+                    targets.setCurrentRow(int(index));
+                    error.setText(problem);
+                    return;
+                }
+                targetsJson.append(config->json());
+                saved.push_back(std::move(*config));
             }
-            if (closed || (row >= 0 && entries[size_t(row)].running)) {
-                error.setText("Stop this destination before changing its settings.");
-                return;
+            for (const auto &entry : entries) {
+                if (!entry.running) continue;
+                if (std::none_of(saved.begin(), saved.end(), [&entry](const Destination &config) {
+                    return config.id == entry.config.id;
+                })) {
+                    error.setText("A removed destination started streaming. Stop it before saving.");
+                    return;
+                }
             }
-            const auto output = QJsonDocument::fromJson(outputParameters.toPlainText().toUtf8());
-            if (!output.isObject()) {
-                error.setText("Advanced output settings must be a JSON object.");
-                return;
-            }
-            if (!video.read(config.video, config.videoSource) || !audio.read(config.audio, config.audioSource)) {
-                error.setText("Use an even width and height in the format 1920x1080, or leave resolution empty.");
-                return;
-            }
-            config.name = name.text().trimmed();
-            config.server = url.toString(QUrl::FullyEncoded);
-            config.key = key.text().trimmed();
-            config.username = auth.isChecked() ? username.text() : QString{};
-            config.password = auth.isChecked() ? password.text() : QString{};
-            config.auth = auth.isChecked();
-            config.autoStart = autoStart->isChecked();
-            config.autoStop = autoStop->isChecked();
-            config.enabled = enabled.isChecked();
-            config.output = output.object();
-            if (save(row, &config)) dialog.accept();
+            if (persist(targetsJson)) dialog.accept();
         });
-        if (dialog.exec() != QDialog::Accepted) return;
-        if (row >= 0) entries[size_t(row)].config = config;
-        else {
-            entries.push_back({config, {}, {}});
-            addRow();
-            list->setCurrentRow(list->count() - 1);
+        if (dialog.exec() != QDialog::Accepted || closed) return;
+        const int selected = targets.currentRow();
+        std::vector<Entry> updated;
+        for (auto &config : saved) {
+            auto existing = findEntry(config.id);
+            if (existing == entries.end()) updated.push_back({std::move(config), {}, {}});
+            else {
+                if (existing->config.json() != config.json()) existing->status.clear();
+                existing->config = std::move(config);
+                updated.push_back(std::move(*existing));
+            }
+        }
+        entries = std::move(updated);
+        {
+            const QSignalBlocker block(list);
+            list->clear();
+            for (size_t index = 0; index < entries.size(); ++index) addRow();
+            list->setCurrentRow(qMin(selected, list->count() - 1));
         }
         refresh();
     }
@@ -1083,6 +1307,7 @@ struct MultistreamDock::State {
     void refresh()
     {
         if (closed) return;
+        int minimumRowWidth = 0;
         for (size_t index = 0; index < entries.size() && int(index) < list->count(); ++index) {
             auto &entry = entries[index];
             QString state = entry.config.enabled ? "Idle" : "Disabled";
@@ -1117,6 +1342,10 @@ struct MultistreamDock::State {
             row->action->setText(entry.running ? "Stop" : "Start");
             row->action->setAccessibleName(row->action->text() + " " + entry.config.name);
             row->action->setEnabled(entry.running ? !entry.running->stopping : entry.config.enabled);
+            const auto dashboard = dashboardLink(entry.config.server);
+            row->dashboard->setVisible(!dashboard.url.isEmpty());
+            row->dashboard->setToolTip(dashboard.title);
+            row->dashboard->setAccessibleName(dashboard.title);
             const auto view = entry.running ? entry.running->videoView : nullptr;
             if (view && !entry.running->stopping) view->updateProgram();
             row->bitrate->setText(bitrate);
@@ -1128,7 +1357,10 @@ struct MultistreamDock::State {
                                        : "This destination follows the shared OBS video encoder");
             const QSize rowSize(0, row->sizeHint().height());
             if (item->sizeHint() != rowSize) item->setSizeHint(rowSize);
+            minimumRowWidth = qMax(minimumRowWidth, row->minimumSizeHint().width());
         }
+        list->setMinimumWidth(minimumRowWidth ? minimumRowWidth + 2 * list->frameWidth() +
+            list->style()->pixelMetric(QStyle::PM_ScrollBarExtent, nullptr, list) : 0);
         const auto *entry = selected();
         const bool running = hasRunningOutput();
         all->setText(running ? "Stop all active" : "Start all enabled");

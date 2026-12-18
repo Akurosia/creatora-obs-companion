@@ -16,6 +16,10 @@ Open **Creatora Companion → Settings → Status bar** to choose which metrics 
 
 Open **Docks → Creatora Multistream** in OBS. Drag the dock by its title bar to make it a separate floating window. Add one destination for each RTMP or RTMPS endpoint and choose whether it starts or stops with the main OBS stream. Each row has an enable checkbox and a Start/Stop button. Disabling a destination prevents future starts. Use Stop to end an output that is already running.
 
+Recognized YouTube and Twitch destinations show a **↗** shortcut next to Start/Stop. It opens the platform's dashboard in your default browser using the account signed in there.
+
+The editor lists all destinations on the left. Use **Add** or **Remove**, or select another destination to edit it in the same window. Edits stay in the window until you choose **Save**, and **Cancel** discards the whole draft. Stop a running destination before editing or removing it.
+
 The editor offers separate destination, encoder, and output settings. Share OBS streaming or recording encoders, share a custom profile with another destination, or select an installed encoder and configure its settings. Custom profiles can select a scene, resolution, frame-rate divisor, audio mixer, and VOD track. If a shared OBS encoder is unavailable, start its corresponding OBS output first.
 
 Each live destination displays its measured outgoing bitrate. For custom video profiles, use **Scene…** to switch scenes or follow OBS Program without restarting the output. Destinations sharing the same custom video encoder switch together. Destinations using the OBS streaming or recording encoder follow that encoder's feed. Live scene selections apply until the output stops.
